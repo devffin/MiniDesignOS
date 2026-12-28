@@ -1,5 +1,7 @@
 # MiniDesignOS
 
+> Current version: **0.1.0.0** (pre-1.0, unstable base)
+
 MiniDesignOS is a tiny, design-first **x86_64 operating system** with a homemade Rust kernel.  
 Temporary project name: **MiniDesignOS**.
 
@@ -100,6 +102,15 @@ Serial markers used by CI:
 - **Release (`.github/workflows/release.yml`)**: runs on version tags (`v*`) and attaches the ISO to the GitHub Release.
 
 This means every PR gets a downloadable ISO artifact, and every tagged version publishes an ISO.
+
+## Branch / release workflow
+
+- `agent` ? agent working branch (every file change is pushed here)
+- `dev` ? unstable / unverified builds
+- `beta` ? near-finished builds
+- `main` ? stable releases only
+
+Versioning starts at **0.x.x.x** (no 1.0.0 until stable release). PR flow: `agent` -> `dev` (unstable/unverified) / `beta` (beta) / `main` (stable release).
 
 ## Design notes
 

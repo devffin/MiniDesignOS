@@ -1,0 +1,301 @@
+﻿//! Portable PS/2 scancode set 1 decoder and keyboard layout mapping.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Azerty,
+    Qwerty,
+}
+
+impl Layout {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Azerty => "AZERTY",
+            Self::Qwerty => "QWERTY",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Azerty => Self::Qwerty,
+            Self::Qwerty => Self::Azerty,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("qwerty") || s.eq_ignore_ascii_case("us") {
+            Self::Qwerty
+        } else {
+            Self::Azerty
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCode {
+    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
+    Minus, Equal, BracketLeft, BracketRight, Backslash, Semicolon, Quote, Backquote,
+    Comma, Dot, Slash,
+    Enter, Escape, Backspace, Tab, Space,
+    Up, Down, Left, Right, Home, End, PageUp, PageDown, Delete,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    Ctrl, Alt, Shift, AltGr,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub key: KeyCode,
+    pub alt: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub altgr: bool,
+    pub pressed: bool,
+}
+
+impl KeyEvent {
+    pub fn typed(self, layout: Layout) -> Option<char> {
+        if !self.pressed || self.ctrl || self.alt || self.altgr {
+            return None;
+        }
+        char_for_key(self.key, self.shift, layout)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecoderState {
+    pub extended: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub altgr: bool,
+    release_expected: bool,
+    release_extended: bool,
+}
+
+impl DecoderState {
+    /// Decode one raw PS/2 byte into at most one key event.
+    pub fn decode(&mut self, byte: u8, _layout: Layout) -> Option<KeyEvent> {
+        if self.release_expected {
+            self.release_expected = false;
+            let is_ext = self.release_extended;
+            self.release_extended = false;
+            let code = byte & 0x7f;
+            let ev = self.decode_pressed(code, is_ext);
+            if let Some(mut e) = ev {
+                e.pressed = false;
+                update_modifiers(&mut self.alt, &mut self.ctrl, &mut self.shift, &mut self.altgr, e.key, false, is_ext);
+                return Some(e);
+            }
+            return None;
+        }
+
+        if byte == 0xe0 {
+            self.extended = true;
+            return None;
+        }
+        if byte == 0xe1 {
+            // Pause/BREAK sequence: ignore.
+            return None;
+        }
+
+        let released = (byte & 0x80) != 0;
+        let code = byte & 0x7f;
+        let is_ext = self.extended;
+        self.extended = false;
+
+        if released {
+            let ev = self.decode_pressed(code, is_ext);
+            if let Some(mut e) = ev {
+                e.pressed = false;
+                update_modifiers(&mut self.alt, &mut self.ctrl, &mut self.shift, &mut self.altgr, e.key, false, is_ext);
+                return Some(e);
+            }
+            return None;
+        }
+
+        let ev = self.decode_pressed(code, is_ext);
+        if let Some(mut e) = ev {
+            e.pressed = true;
+            e.alt = self.alt;
+            e.ctrl = self.ctrl;
+            e.shift = self.shift;
+            e.altgr = self.altgr;
+            update_modifiers(&mut self.alt, &mut self.ctrl, &mut self.shift, &mut self.altgr, e.key, true, is_ext);
+            return Some(e);
+        }
+        None
+    }
+
+    fn decode_pressed(&self, code: u8, ext: bool) -> Option<KeyEvent> {
+        let key = if ext {
+            match code {
+                0x48 => KeyCode::Up,
+                0x50 => KeyCode::Down,
+                0x4b => KeyCode::Left,
+                0x4d => KeyCode::Right,
+                0x47 => KeyCode::Home,
+                0x4f => KeyCode::End,
+                0x49 => KeyCode::PageUp,
+                0x51 => KeyCode::PageDown,
+                0x53 => KeyCode::Delete,
+                0x1c => KeyCode::Enter,
+                0x1d => KeyCode::Ctrl,
+                0x38 => KeyCode::AltGr,
+                _ => KeyCode::Unknown,
+            }
+        } else {
+            match code {
+                0x01 => KeyCode::Escape,
+                0x02 => KeyCode::Num1, 0x03 => KeyCode::Num2, 0x04 => KeyCode::Num3,
+                0x05 => KeyCode::Num4, 0x06 => KeyCode::Num5, 0x07 => KeyCode::Num6,
+                0x08 => KeyCode::Num7, 0x09 => KeyCode::Num8, 0x0a => KeyCode::Num9,
+                0x0b => KeyCode::Num0,
+                0x0c => KeyCode::Minus, 0x0d => KeyCode::Equal,
+                0x0e => KeyCode::Backspace, 0x0f => KeyCode::Tab,
+                0x10 => KeyCode::Q, 0x11 => KeyCode::W, 0x12 => KeyCode::E,
+                0x13 => KeyCode::R, 0x14 => KeyCode::T, 0x15 => KeyCode::Y,
+                0x16 => KeyCode::U, 0x17 => KeyCode::I, 0x18 => KeyCode::O,
+                0x19 => KeyCode::P, 0x1a => KeyCode::BracketLeft, 0x1b => KeyCode::BracketRight,
+                0x1c => KeyCode::Enter, 0x1d => KeyCode::Ctrl,
+                0x1e => KeyCode::A, 0x1f => KeyCode::S, 0x20 => KeyCode::D,
+                0x21 => KeyCode::F, 0x22 => KeyCode::G, 0x23 => KeyCode::H,
+                0x24 => KeyCode::J, 0x25 => KeyCode::K, 0x26 => KeyCode::L,
+                0x27 => KeyCode::Semicolon, 0x28 => KeyCode::Quote, 0x29 => KeyCode::Backquote,
+                0x2a => KeyCode::Shift, 0x2b => KeyCode::Backslash,
+                0x2c => KeyCode::Z, 0x2d => KeyCode::X, 0x2e => KeyCode::C,
+                0x2f => KeyCode::V, 0x30 => KeyCode::B, 0x31 => KeyCode::N,
+                0x32 => KeyCode::M, 0x33 => KeyCode::Comma, 0x34 => KeyCode::Dot,
+                0x35 => KeyCode::Slash, 0x36 => KeyCode::Shift,
+                0x38 => KeyCode::Alt, 0x39 => KeyCode::Space,
+                0x3b => KeyCode::F1, 0x3c => KeyCode::F2, 0x3d => KeyCode::F3,
+                0x3e => KeyCode::F4, 0x3f => KeyCode::F5, 0x40 => KeyCode::F6,
+                0x41 => KeyCode::F7, 0x42 => KeyCode::F8, 0x43 => KeyCode::F9,
+                0x44 => KeyCode::F10, 0x57 => KeyCode::F11, 0x58 => KeyCode::F12,
+                _ => KeyCode::Unknown,
+            }
+        };
+        if key == KeyCode::Unknown {
+            return None;
+        }
+        Some(KeyEvent {
+            key,
+            alt: self.alt,
+            ctrl: self.ctrl,
+            shift: self.shift,
+            altgr: self.altgr,
+            pressed: true,
+        })
+    }
+}
+
+fn update_modifiers(
+    alt: &mut bool, ctrl: &mut bool, shift: &mut bool, altgr: &mut bool,
+    key: KeyCode, pressed: bool, ext: bool,
+) {
+    match key {
+        KeyCode::Alt => *alt = pressed,
+        KeyCode::AltGr => *altgr = pressed,
+        KeyCode::Ctrl => *ctrl = pressed,
+        KeyCode::Shift => *shift = pressed,
+        _ => { let _ = ext; }
+    }
+}
+
+/// Map a physical key to a printable character for the chosen layout.
+pub fn char_for_key(key: KeyCode, shift: bool, layout: Layout) -> Option<char> {
+    let azerty = layout == Layout::Azerty;
+    let upper = shift;
+    let letter = |lower: char, upper_char: char| if upper { upper_char } else { lower };
+
+    Some(match key {
+        KeyCode::A => if azerty { letter('q', 'Q') } else { letter('a', 'A') },
+        KeyCode::B => letter('b', 'B'),
+        KeyCode::C => letter('c', 'C'),
+        KeyCode::D => letter('d', 'D'),
+        KeyCode::E => letter('e', 'E'),
+        KeyCode::F => letter('f', 'F'),
+        KeyCode::G => letter('g', 'G'),
+        KeyCode::H => letter('h', 'H'),
+        KeyCode::I => letter('i', 'I'),
+        KeyCode::J => letter('j', 'J'),
+        KeyCode::K => letter('k', 'K'),
+        KeyCode::L => letter('l', 'L'),
+        KeyCode::M => if azerty { if shift { '?' } else { ',' } } else { letter('m', 'M') },
+        KeyCode::N => letter('n', 'N'),
+        KeyCode::O => letter('o', 'O'),
+        KeyCode::P => letter('p', 'P'),
+        KeyCode::Q => if azerty { letter('a', 'A') } else { letter('q', 'Q') },
+        KeyCode::R => letter('r', 'R'),
+        KeyCode::S => letter('s', 'S'),
+        KeyCode::T => letter('t', 'T'),
+        KeyCode::U => letter('u', 'U'),
+        KeyCode::V => letter('v', 'V'),
+        KeyCode::W => if azerty { letter('z', 'Z') } else { letter('w', 'W') },
+        KeyCode::X => letter('x', 'X'),
+        KeyCode::Y => letter('y', 'Y'),
+        KeyCode::Z => if azerty { letter('w', 'W') } else { letter('z', 'Z') },
+        KeyCode::Num0 => if shift { ')' } else { '0' },
+        KeyCode::Num1 => if shift { '!' } else { '1' },
+        KeyCode::Num2 => if shift { '@' } else { '2' },
+        KeyCode::Num3 => if shift { '#' } else { '3' },
+        KeyCode::Num4 => if shift { '$' } else { '4' },
+        KeyCode::Num5 => if shift { '%' } else { '5' },
+        KeyCode::Num6 => if shift { '^' } else { '6' },
+        KeyCode::Num7 => if shift { '&' } else { '7' },
+        KeyCode::Num8 => if shift { '*' } else { '8' },
+        KeyCode::Num9 => if shift { '(' } else { '9' },
+        KeyCode::Minus => if shift { '_' } else { '-' },
+        KeyCode::Equal => if shift { '+' } else { '=' },
+        KeyCode::BracketLeft => if azerty { if shift { '?' } else { '?' } } else if shift { '{' } else { '[' },
+        KeyCode::BracketRight => if azerty { if shift { '?' } else { '?' } } else if shift { '}' } else { ']' },
+        KeyCode::Backslash => if azerty { if shift { '?' } else { '?' } } else if shift { '|' } else { '\\' },
+        KeyCode::Semicolon => if azerty { letter('m', 'M') } else if shift { ':' } else { ';' },
+        KeyCode::Quote => if azerty { if shift { '%' } else { '?' } } else if shift { '"' } else { '\'' },
+        KeyCode::Backquote => if shift { '~' } else { '`' },
+        KeyCode::Comma => if azerty { if shift { '.' } else { ';' } } else if shift { '<' } else { ',' },
+        KeyCode::Dot => if azerty { if shift { '/' } else { ':' } } else if shift { '>' } else { '.' },
+        KeyCode::Slash => if azerty { if shift { '!' } else { '!' } } else if shift { '?' } else { '/' },
+        KeyCode::Space => ' ',
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(st: &mut DecoderState, byte: u8, layout: Layout) -> KeyEvent {
+        st.decode(byte, layout).expect("expected event")
+    }
+
+    #[test]
+    fn azerty_physical_positions() {
+        let mut st = DecoderState::default();
+        assert_eq!(press(&mut st, 0x10, Layout::Azerty).typed(Layout::Azerty), Some('a'));
+        assert_eq!(press(&mut st, 0x1e, Layout::Azerty).typed(Layout::Azerty), Some('q'));
+        assert_eq!(press(&mut st, 0x2c, Layout::Azerty).typed(Layout::Azerty), Some('w'));
+        assert_eq!(press(&mut st, 0x11, Layout::Qwerty).typed(Layout::Qwerty), Some('w'));
+    }
+
+    #[test]
+    fn extended_arrows_and_release() {
+        let mut st = DecoderState::default();
+        assert!(st.decode(0xe0, Layout::Azerty).is_none());
+        assert_eq!(press(&mut st, 0x48, Layout::Azerty).key, KeyCode::Up);
+        assert!(st.decode(0xe0, Layout::Azerty).is_none());
+        let release = st.decode(0xc8, Layout::Azerty).expect("release event");
+        assert_eq!(release.key, KeyCode::Up);
+        assert!(!release.pressed);
+    }
+
+    #[test]
+    fn alt_shortcut_modifiers() {
+        let mut st = DecoderState::default();
+        press(&mut st, 0x38, Layout::Azerty); // Alt down
+        let f2 = press(&mut st, 0x3c, Layout::Azerty);
+        assert!(f2.alt);
+        assert_eq!(f2.key, KeyCode::F2);
+        assert_eq!(f2.typed(Layout::Azerty), None);
+    }
+}

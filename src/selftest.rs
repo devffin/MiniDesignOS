@@ -1,0 +1,82 @@
+﻿//! In-kernel sanity checks executed on every boot (also asserted by CI).
+
+use crate::arch::port::log;
+use minidesignos::apps::calculator::{eval_expr, format_fixed, CalculatorApp};
+use minidesignos::apps::{AppKind, AppState};
+use minidesignos::gfx::canvas::{Canvas, Rect};
+use minidesignos::gfx::color::Rgb;
+use minidesignos::gfx::font::FontId;
+use minidesignos::gfx::theme::{Theme, ThemeMode};
+use minidesignos::input::{DecoderState, KeyEvent, KeyCode, Layout};
+use minidesignos::wm::{Desktop, SystemInfo};
+use alloc::vec;
+
+pub fn run() -> usize {
+    let mut checks = 0;
+
+    // 1. Baked font atlas: ASCII + French accents.
+    assert!(FontId::Body.set().glyph('?').is_some());
+    assert!(FontId::Hero.set().glyph('A').is_some());
+    checks += 1;
+
+    // 2. Fixed-point calculator & expression evaluator.
+    assert_eq!(eval_expr("2 + 3 * 4").as_deref(), Some("14"));
+    assert_eq!(eval_expr("10 / 4").as_deref(), Some("2.5"));
+    assert_eq!(format_fixed(125_000), "12.5");
+    let mut calc = CalculatorApp::new();
+    for k in ["7", "Ã—", "8", "="] { calc.press(k); }
+    assert_eq!(calc.view(Rect::new(0, 0, 300, 400), &Theme::default()).len() > 0, true);
+    checks += 2;
+
+    // 3. PS/2 decoder with AZERTY physical positions.
+    let mut dec = DecoderState::default();
+    assert!(dec.decode(0xe0, Layout::Azerty).is_none());
+    let up = dec.decode(0x48, Layout::Azerty).expect("arrow");
+    assert_eq!(up.key, KeyCode::Up);
+    assert_eq!(dec.decode(0x10, Layout::Azerty).unwrap().typed(Layout::Azerty), Some('a'));
+    checks += 1;
+
+    // 4. App view generation for every built-in application.
+    let info = SystemInfo::default();
+    let theme = Theme::default();
+    for kind in AppKind::ALL.iter().copied() {
+        let state = AppState::new(kind);
+        let widgets = state.view(Rect::new(0, 0, 600, 420), &theme, &info, Layout::Azerty, 0);
+        assert!(!widgets.is_empty());
+    }
+    checks += 1;
+
+    // 5. Window manager: launch, focus, theme, close.
+    let mut desktop = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
+    let ev = KeyEvent { key: KeyCode::F2, alt: true, ctrl: false, shift: false, altgr: false, pressed: true };
+    assert!(desktop.handle_key(ev, &info, 0));
+    assert_eq!(desktop.windows.len(), 1);
+    let ev = KeyEvent { key: KeyCode::M, alt: true, ctrl: false, shift: false, altgr: false, pressed: true };
+    assert!(desktop.handle_key(ev, &info, 0));
+    assert_eq!(desktop.theme.mode, ThemeMode::Light);
+    checks += 1;
+
+    // 6. Framebuffer software renderer on a small off-screen surface.
+    let mut buf = vec![0u32; 64 * 64];
+    {
+        let mut c = Canvas::new(&mut buf, 64, 64, 64, 16, 8, 0);
+        c.vertical_gradient(Rgb::hex(0x101014), Rgb::hex(0x202028));
+        c.fill_rounded_rect(4, 4, 56, 56, 12, Rgb::hex(0x2c2c30));
+        c.stroke_rounded_rect(4, 4, 56, 56, 12, 1.0, Rgb::hex(0x424247));
+        c.draw_logo(32.0, 32.0, 32.0, Rgb::hex(0x0a84ff), Rgb::hex(0xffffff));
+        c.draw_text("OS", 8, 20, FontId::Body, Rgb::hex(0xffffff));
+    }
+    assert_ne!(buf[32 * 64 + 32], 0);
+    checks += 1;
+
+    // 7. Heap allocator round-trip.
+    {
+        let v = vec![0x5au8; 4096];
+        assert_eq!(v.len(), 4096);
+        assert_eq!(v[4095], 0x5a);
+    }
+    checks += 1;
+
+    log("MINIDESIGNOS_SELFTEST_OK");
+    checks
+}

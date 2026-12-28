@@ -1,0 +1,52 @@
+name: Release ISO
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish ISO
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xorriso qemu-system-x86 mtools make python3
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+          targets: x86_64-unknown-none
+
+      - name: Run unit tests
+        run: cargo test --target x86_64-unknown-linux-gnu --verbose
+
+      - name: Build bootable ISO
+        run: make iso
+
+      - name: Self-test ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 90s qemu-system-x86_64 \
+            -cdrom MiniDesignOS.iso -m 256M -machine q35 -no-reboot -display none \
+            -serial file:serial.log -device isa-debug-exit,iobase=0xf4,iosize=0x01 || true
+          grep -q "MINIDESIGNOS_SELFTEST_DONE" serial.log
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            MiniDesignOS.iso
+            serial.log
+          generate_release_notes: true
+          fail_on_unmatched_files: true

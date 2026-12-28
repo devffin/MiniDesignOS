@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests (host)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test --target x86_64-unknown-linux-gnu --verbose
+
+  build-iso:
+    name: Build + self-test ISO
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xorriso qemu-system-x86 mtools make python3
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+          targets: x86_64-unknown-none
+
+      - name: Build bootable ISO
+        run: make iso
+
+      - name: Run kernel self-test in QEMU (headless)
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > serial.log
+          timeout 90s qemu-system-x86_64 \
+            -cdrom MiniDesignOS.iso \
+            -m 256M \
+            -machine q35 \
+            -no-reboot \
+            -display none \
+            -serial file:serial.log \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x01 || true
+          echo "---- serial.log ----"
+          cat serial.log
+          echo "--------------------"
+          grep -q "MINIDESIGNOS_BOOT" serial.log
+          grep -q "MINIDESIGNOS_SELFTEST_OK" serial.log
+          grep -q "MINIDESIGNOS_UI_READY" serial.log
+          grep -q "MINIDESIGNOS_READY" serial.log
+          grep -q "MINIDESIGNOS_SELFTEST_DONE" serial.log
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniDesignOS-iso-${{ github.sha }}
+          path: MiniDesignOS.iso
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload serial log (debug)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-serial-log-${{ github.sha }}
+          path: serial.log
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,9 @@
+/target/
+/.limine/
+/iso/
+/build/
+/dist/
+*.iso
+*.ppm
+*.png
+.DS_Store

@@ -1,0 +1,95 @@
+//! "À propos" — system overview and shortcut entry point.
+
+use crate::gfx::canvas::Rect;
+use crate::gfx::font::FontId;
+use crate::gfx::theme::Theme;
+use crate::gfx::widgets::{ButtonStyle, Widget};
+use crate::input::{KeyCode, KeyEvent};
+use crate::util::{format_bytes, format_uptime, TextBuf};
+use crate::wm::{AppContext, Command, SystemInfo};
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
+#[derive(Default)]
+pub struct AboutApp;
+
+impl AboutApp {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    pub fn view(&self, area: Rect, theme: &Theme, info: &SystemInfo, ticks: u64) -> Vec<Widget> {
+        let mut out = Vec::new();
+        let pad = 24;
+        let x = area.x + pad;
+        let w = area.w - 2 * pad;
+
+        out.push(Widget::logo(x, area.y + 12, 48));
+        out.push(Widget::Label {
+            text: "MiniDesignOS".to_string(),
+            rect: Rect::new(x + 62, area.y + 14, w - 62, 34),
+            font: FontId::Title,
+            muted: false,
+        });
+        out.push(Widget::Label {
+            text: "Un système léger au design soigné".to_string(),
+            rect: Rect::new(x + 62, area.y + 48, w - 62, 22),
+            font: FontId::Body,
+            muted: true,
+        });
+        out.push(Widget::Separator {
+            rect: Rect::new(x, area.y + 86, w, 1),
+        });
+
+        let mut mem = TextBuf::<32>::new();
+        let uptime = format_uptime(ticks.saturating_sub(info.boot_ticks), &mut mem).to_string();
+        let mem_str = format_bytes(info.memory_total, &mut TextBuf::<32>::new()).to_string();
+        let mut screen = TextBuf::<48>::new();
+        let _ = core::fmt::Write::write_fmt(&mut screen, format_args!("{} × {}", info.width, info.height));
+
+        let rows = [
+            ("Version", info.version.to_string()),
+            ("Build", info.build.to_string()),
+            ("Architecture", "x86_64 (noyau Rust)".to_string()),
+            ("Processeur", info.cpu.to_string()),
+            ("Firmware", info.firmware.to_string()),
+            ("Mémoire détectée", mem_str),
+            ("Écran", screen.as_str().to_string()),
+            ("Temps de session", uptime),
+            ("Apparence", theme.mode.label().to_string()),
+        ];
+        let mut y = area.y + 98;
+        for (k, v) in rows {
+            out.push(Widget::Row {
+                key: k.to_string(),
+                value: v,
+                rect: Rect::new(x, y, w, 26),
+            });
+            y += 27;
+        }
+
+        let by = area.bottom() - 52;
+        out.extend(crate::wm::button_row(
+            &[1, 2],
+            &["Réglages & raccourcis", "Fermer"],
+            &[ButtonStyle::Primary, ButtonStyle::Secondary],
+            Rect::new(x, by, w, 34),
+            12,
+        ));
+        out
+    }
+
+    pub fn on_key(&mut self, ev: KeyEvent, ctx: &mut AppContext<'_>) -> Option<Command> {
+        if !ev.pressed || ev.alt || ev.ctrl {
+            return None;
+        }
+        match ev.key {
+            KeyCode::Enter => match ctx.focus_index {
+                0 => Some(Command::OpenApp(crate::apps::AppKind::Settings)),
+                1 => Some(Command::CloseFocused),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}

@@ -1,0 +1,29 @@
+[package]
+name = "minidesignos"
+version = "0.1.0"
+edition = "2024"
+authors = ["MiniDesignOS Contributors"]
+description = "A tiny, design-first x86_64 operating system with a homemade kernel"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "minidesignos"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1
+panic = "abort"

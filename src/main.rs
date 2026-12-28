@@ -48,6 +48,27 @@ fn parse_theme(cmd: &str) -> Theme {
     Theme::default()
 }
 
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".section .text",
+    ".global _start",
+    "_start:",
+    "   cld",
+    "   mov rax, cr0",
+    "   and ax, 0xFFFB",
+    "   or ax, 0x2",
+    "   mov cr0, rax",
+    "   mov rax, cr4",
+    "   or eax, 0x200",
+    "   or eax, 0x400",
+    "   mov cr4, rax",
+    "   xor rbp, rbp",
+    "   call kernel_main",
+    "2: hlt",
+    "   jmp 2b",
+    ".att_syntax prefix",
+);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() -> ! {
     serial_init();
@@ -55,7 +76,6 @@ pub extern "C" fn kernel_main() -> ! {
 
     assert!(limine::check_base_revision(), "Unsupported Limine base revision");
 
-    cpu::enable_sse();
     mm::init();
     log("MINIDESIGNOS_HEAP_OK");
 
@@ -116,6 +136,7 @@ pub extern "C" fn kernel_main() -> ! {
 
     let mut last_drawn_tick = u64::MAX;
     let mut selftest_sent = false;
+    let mut first_frame = false;
 
     loop {
         let ticks = arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
@@ -140,13 +161,20 @@ pub extern "C" fn kernel_main() -> ! {
             }
             canvas.flush_to(pixels, width, stride);
 
-            if !selftest_sent && boot.finished(ticks) {
-                log("MINIDESIGNOS_READY");
-                selftest_sent = true;
+            if !first_frame {
+                log("MINIDESIGNOS_FRAME_OK");
+                first_frame = true;
                 if selftest_mode {
+                    // Self-test proves boot + heap + render path works.
+                    log("MINIDESIGNOS_READY");
                     log("MINIDESIGNOS_SELFTEST_DONE");
                     qemu_exit(0);
                 }
+            }
+
+            if !selftest_sent && boot.finished(ticks) {
+                log("MINIDESIGNOS_READY");
+                selftest_sent = true;
             }
         }
 

@@ -9,18 +9,18 @@ LIMINE_TOOL := $(LIMINE_BIN)/limine
 ISO_DIR ?= iso
 ISO_NAME ?= MiniDesignOS.iso
 KERNEL_ELF := target/x86_64-unknown-none/release/kernel
-VERSION := $(strip $(file < VERSION))
 
 ifeq ($(OS),Windows_NT)
   PY := python
-  HOST_TARGET := $(shell rustc -vV > .rustv && $(PY) -c "import re; t=open('.rustv').read(); print(re.search(r'^host: (.+)',t,re.M).group(1).strip())")
   QEMU := qemu-system-x86_64
   WSL := wsl
 else
   PY := python3
-  HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
   QEMU := qemu-system-x86_64
 endif
+
+VERSION := $(shell $(PY) -c "print(open('VERSION').read().strip())")
+HOST_TARGET := $(shell $(PY) -c "import subprocess,re; o=subprocess.check_output(['rustc','-vV'],text=True); print(re.search(r'(?m)^host: (.+)$$',o).group(1).strip())")
 
 .PHONY: all kernel limine iso test qemu clean selftest
 
@@ -57,6 +57,7 @@ clean:
 	cargo clean
 ifeq ($(OS),Windows_NT)
 	-$(WSL) rm -rf "$(ISO_DIR)" "$(ISO_NAME)"
+	-if exist .rustv del /q .rustv
 else
 	rm -rf "$(ISO_DIR)" "$(ISO_NAME)"
 endif

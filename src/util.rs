@@ -40,7 +40,11 @@ impl<const N: usize> Write for TextBuf<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let bytes = s.as_bytes();
         let remaining = N.saturating_sub(self.len + 1); // keep NUL terminator room
-        let count = bytes.len().min(remaining);
+        let mut count = bytes.len().min(remaining);
+        // Never split a multi-byte UTF-8 sequence: `as_str` would become invalid.
+        while count > 0 && !s.is_char_boundary(count) {
+            count -= 1;
+        }
         self.buf[self.len..self.len + count].copy_from_slice(&bytes[..count]);
         self.len += count;
         if N > 0 {
@@ -116,5 +120,12 @@ mod tests {
         assert_eq!(format_uptime(366_100, &mut b), "01:01:01");
         assert_eq!(format_bytes(2048, &mut b), "2.0 KiB");
         assert_eq!(format_bytes(512, &mut b), "512 o");
+    }
+
+    #[test]
+    fn utf8_truncation_stays_valid() {
+        let mut b = TextBuf::<5>::new();
+        let _ = write!(b, "aéé"); // only 4 payload bytes fit; second "é" must not be split
+        assert_eq!(b.as_str(), "aé");
     }
 }

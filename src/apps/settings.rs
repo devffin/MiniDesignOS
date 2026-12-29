@@ -15,12 +15,12 @@ pub struct SettingsApp;
 
 const SHORTCUTS: [(&str, &str); 7] = [
     ("Alt + F1…F4", "Ouvrir une application"),
-    ("Alt + Tab", "Changer de fenêtre"),
-    ("Alt + Q", "Fermer la fenêtre"),
+    ("Alt + Tab / Q", "Changer / fermer une fenêtre"),
     ("Alt + Flèches", "Déplacer la fenêtre"),
-    ("Alt + M / L", "Thème / Clavier"),
+    ("Alt + M / L", "Thème / clavier"),
     ("Alt + Espace", "Menu système"),
-    ("Tab / Entrée", "Naviguer / Valider"),
+    ("Souris", "Cliquer, glisser, fenêtres"),
+    ("Tab / Entrée", "Naviguer / valider"),
 ];
 
 impl SettingsApp {
@@ -60,7 +60,7 @@ impl SettingsApp {
 
         out.push(Widget::Separator { rect: Rect::new(x, y, w, 1) });
         y += 10;
-        out.push(Widget::Label { text: "Clavier (sans souris)".to_string(), rect: Rect::new(x, y, w, 20), font: FontId::Small, muted: true });
+        out.push(Widget::Label { text: "Clavier et souris".to_string(), rect: Rect::new(x, y, w, 20), font: FontId::Small, muted: true });
         y += 24;
         out.extend(crate::wm::button_row(
             &[7, 8],

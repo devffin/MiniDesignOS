@@ -7,7 +7,7 @@ use minidesignos::gfx::canvas::{Canvas, Rect};
 use minidesignos::gfx::color::Rgb;
 use minidesignos::gfx::font::FontId;
 use minidesignos::gfx::theme::{Theme, ThemeMode};
-use minidesignos::input::{DecoderState, KeyEvent, KeyCode, Layout};
+use minidesignos::input::{DecoderState, KeyEvent, KeyCode, Layout, MouseDecoder};
 use minidesignos::wm::{Desktop, SystemInfo};
 use alloc::vec;
 
@@ -33,12 +33,18 @@ pub fn run() -> usize {
     assert_eq!(calc.view(Rect::new(0, 0, 300, 400), &Theme::default()).len() > 0, true);
     checks += 2;
 
-    // 3. PS/2 decoder with AZERTY physical positions.
+    // 3. PS/2 decoders: AZERTY physical positions + mouse packet assembly.
     let mut dec = DecoderState::default();
     assert!(dec.decode(0xe0, Layout::Azerty).is_none());
     let up = dec.decode(0x48, Layout::Azerty).expect("arrow");
     assert_eq!(up.key, KeyCode::Up);
     assert_eq!(dec.decode(0x10, Layout::Azerty).unwrap().typed(Layout::Azerty), Some('a'));
+    let mut mdec = MouseDecoder::default();
+    assert!(mdec.feed(0x09).is_none());
+    assert!(mdec.feed(12).is_none());
+    let pkt = mdec.feed(5).expect("mouse packet");
+    assert_eq!((pkt.dx, pkt.dy), (12, -5));
+    assert!(pkt.buttons.left);
     checks += 1;
 
     // 4. App view generation for every built-in application.

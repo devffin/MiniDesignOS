@@ -145,7 +145,7 @@ impl Theme {
         }
     }
 
-    /// Traffic-light dots in the titlebar (decorative, no mouse).
+    /// Traffic-light dots in the titlebar (close, minimize, maximize).
     pub const fn traffic_dots(&self) -> [Rgb; 3] {
         match self.mode {
             ThemeMode::Dark => [

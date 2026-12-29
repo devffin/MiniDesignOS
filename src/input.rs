@@ -64,6 +64,64 @@ impl KeyEvent {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseButtons {
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
+}
+
+/// One decoded PS/2 mouse packet. `dx`/`dy` are relative screen deltas
+/// (`dy > 0` moves the pointer down).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MousePacket {
+    pub dx: i32,
+    pub dy: i32,
+    pub buttons: MouseButtons,
+}
+
+/// Three-byte PS/2 mouse packet assembler (standard streaming mode).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MouseDecoder {
+    buf: [u8; 3],
+    len: usize,
+}
+
+impl MouseDecoder {
+    /// Feed one raw PS/2 byte. Returns a packet every third byte.
+    pub fn feed(&mut self, byte: u8) -> Option<MousePacket> {
+        if self.len == 0 && (byte & 0x08) == 0 {
+            // First byte of a packet always has bit 3 set; drop until resynced.
+            return None;
+        }
+        self.buf[self.len] = byte;
+        self.len += 1;
+        if self.len < 3 {
+            return None;
+        }
+        self.len = 0;
+        let flags = self.buf[0];
+        let mut dx = self.buf[1] as i32;
+        let mut dy = self.buf[2] as i32;
+        if flags & 0x10 != 0 {
+            dx -= 256;
+        }
+        if flags & 0x20 != 0 {
+            dy -= 256;
+        }
+        Some(MousePacket {
+            dx,
+            // PS/2 Y grows upward, screen Y grows downward.
+            dy: -dy,
+            buttons: MouseButtons {
+                left: flags & 0x01 != 0,
+                right: flags & 0x02 != 0,
+                middle: flags & 0x04 != 0,
+            },
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DecoderState {
     pub extended: bool,
@@ -421,5 +479,47 @@ mod tests {
         assert!(f2.alt);
         assert_eq!(f2.key, KeyCode::F2);
         assert_eq!(f2.typed(Layout::Azerty), None);
+    }
+
+    #[test]
+    fn mouse_packets_decode_signed_motion_and_buttons() {
+        let mut dec = MouseDecoder::default();
+        // Right 12, up 5, left button.
+        assert!(dec.feed(0x09).is_none());
+        assert!(dec.feed(12).is_none());
+        let p = dec.feed(5).expect("packet");
+        assert_eq!(p.dx, 12);
+        assert_eq!(p.dy, -5);
+        assert!(p.buttons.left && !p.buttons.right && !p.buttons.middle);
+
+        // Negative X (-8 = 0xf8), down 3 (PS/2 -3 = 0xfd), right button.
+        assert!(dec.feed(0x3a).is_none());
+        assert!(dec.feed(0xf8).is_none());
+        let p = dec.feed(0xfd).expect("packet");
+        assert_eq!(p.dx, -8);
+        assert_eq!(p.dy, 3);
+        assert!(p.buttons.right && !p.buttons.left);
+
+        // -128 (0x80) and -128 (0x80) with both sign bits set.
+        let _ = dec.feed(0x3f);
+        let _ = dec.feed(0x80);
+        let p = dec.feed(0x80).expect("packet");
+        assert_eq!(p.dx, -128);
+        assert_eq!(p.dy, 128);
+        assert!(p.buttons.left && p.buttons.right && p.buttons.middle);
+    }
+
+    #[test]
+    fn mouse_decoder_resyncs_on_missing_sync_bit() {
+        let mut dec = MouseDecoder::default();
+        // Stray bytes without bit 3 are dropped until a valid packet header.
+        assert!(dec.feed(0x00).is_none());
+        assert!(dec.feed(0x07).is_none());
+        assert!(dec.feed(0x08).is_none());
+        assert!(dec.feed(1).is_none());
+        let p = dec.feed(2).expect("packet");
+        assert_eq!(p.dx, 1);
+        assert_eq!(p.dy, -2);
+        assert!(!p.buttons.left);
     }
 }

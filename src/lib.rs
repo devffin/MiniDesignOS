@@ -7,6 +7,14 @@
 
 extern crate alloc;
 
+/// Version string as written in the repository's `VERSION` file (e.g. `0.2.0.0`).
+pub const VERSION_RAW: &str = include_str!("../VERSION");
+
+/// User-visible version (trimmed `VERSION` file, `x.y.z.w` scheme pre-1.0).
+pub fn version() -> &'static str {
+    VERSION_RAW.trim()
+}
+
 pub mod apps;
 pub mod gfx;
 pub mod input;

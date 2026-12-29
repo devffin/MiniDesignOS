@@ -1,7 +1,7 @@
 //! Minimal, macOS-inspired boot screen drawn entirely by our kernel.
 //!
 //! Flat gradient, soft glow, geometric emblem, Inter wordmark, hairline progress
-//! bar, and a smooth fade into the desktop. No wallpaper, no mouse.
+//! bar, and a smooth fade into the desktop. No wallpaper by design.
 
 extern crate alloc;
 
@@ -15,7 +15,7 @@ const STEPS: [&str; 6] = [
     "Initialisation de l'affichage",
     "Cartographie de la mémoire",
     "Interruptions et horloge",
-    "Clavier PS/2",
+    "Clavier et souris PS/2",
     "Compositeur graphique",
     "Chargement des applications",
 ];

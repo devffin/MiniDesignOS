@@ -13,15 +13,14 @@ mod selftest;
 use arch::cpu;
 use arch::idt;
 use arch::keyboard;
+use arch::mouse;
 use arch::pic;
 use arch::port::{log, qemu_exit, serial_init};
 use boot::BootScreen;
 use minidesignos::gfx::canvas::Canvas;
 use minidesignos::gfx::theme::{Accent, Theme, ThemeMode};
-use minidesignos::input::{DecoderState, Layout};
+use minidesignos::input::{DecoderState, Layout, MouseDecoder};
 use minidesignos::wm::{Desktop, SystemInfo};
-
-const VERSION_FILE: &str = include_str!("../VERSION");
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -82,7 +81,16 @@ pub extern "C" fn kernel_main() -> ! {
     cpu::disable_apic();
     idt::init();
     pic::pit_init_100hz();
+    // Interrupts are still disabled: bring up the PS/2 mouse first so its ACK
+    // bytes are consumed by the controller init, then enable IRQs.
+    let mouse_ready = mouse::init();
+    cpu::sti();
     log("MINIDESIGNOS_IDT_OK");
+    log(if mouse_ready {
+        "MINIDESIGNOS_MOUSE_OK"
+    } else {
+        "MINIDESIGNOS_MOUSE_UNAVAILABLE"
+    });
 
     let fb = limine::framebuffer();
     let width = fb.width as i32;
@@ -106,9 +114,13 @@ pub extern "C" fn kernel_main() -> ! {
         .map(|e| e.length)
         .sum();
 
+    let version = minidesignos::version();
+    let build: &'static str = alloc::boxed::Box::leak(
+        alloc::format!("v{}-base", version).into_boxed_str(),
+    );
     let mut info = SystemInfo {
-        version: VERSION_FILE.trim(),
-        build: "v0.1.0.0-base",
+        version,
+        build,
         cpu: cpu::cpu_brand(),
         firmware: limine::firmware_name(),
         memory_total: mem_total,
@@ -131,6 +143,7 @@ pub extern "C" fn kernel_main() -> ! {
     let boot = BootScreen::new(start_tick, selftest_mode);
 
     let mut decoder = DecoderState::default();
+    let mut mouse_decoder = MouseDecoder::default();
     let mut canvas = Canvas::new(back, width, height, width, fb.red_mask_shift as u32, fb.green_mask_shift as u32, fb.blue_mask_shift as u32);
 
     log("MINIDESIGNOS_UI_READY");
@@ -152,6 +165,15 @@ pub extern "C" fn kernel_main() -> ! {
             }
         }
 
+        while let Some(byte) = mouse::pop() {
+            if let Some(pkt) = mouse_decoder.feed(byte) {
+                // Ignore pointer input while the boot screen still covers the desktop.
+                if boot.finished(ticks) && !desktop.handle_mouse(pkt, &info, ticks) {
+                    qemu_exit(0);
+                }
+            }
+        }
+
         if ticks != last_drawn_tick {
             last_drawn_tick = ticks;
             info.memory_used = mm::used() as u64;
@@ -164,7 +186,7 @@ pub extern "C" fn kernel_main() -> ! {
                 if boot.fade(ticks) > 0 {
                     desktop.render(&mut canvas, &info, ticks);
                 }
-                boot.render(&mut canvas, ticks, &desktop.theme, VERSION_FILE.trim());
+                boot.render(&mut canvas, ticks, &desktop.theme, version);
             }
             canvas.flush_to(pixels, width, stride);
 

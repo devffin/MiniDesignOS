@@ -131,15 +131,17 @@ pub fn render(canvas: &mut Canvas<'_>, theme: &Theme, widget: &Widget, focused: 
             canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8, theme.surface_alt);
             canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8, 1.0, theme.border);
             let base = baseline(*rect, FontId::Body);
+            // Save/restore the ambient (window) clip instead of resetting it.
+            let previous_clip = canvas.clip;
+            canvas.set_clip(Rect::new(rect.x + 8, rect.y, rect.w - 16, rect.h));
             if text.is_empty() {
                 canvas.draw_text(placeholder, rect.x + 10, base, FontId::Body, theme.text_muted);
             } else {
-                canvas.set_clip(Rect::new(rect.x + 8, rect.y, rect.w - 16, rect.h));
                 canvas.draw_text(text, rect.x + 10, base, FontId::Body, theme.text);
                 let caret_x = rect.x + 10 + canvas.text_width(text, FontId::Body);
                 canvas.fill_rect(caret_x + 1, rect.y + 7, 2, rect.h - 14, theme.accent_color);
-                canvas.reset_clip();
             }
+            canvas.clip = previous_clip;
             if focused {
                 canvas.stroke_rounded_rect(rect.x - 2, rect.y - 2, rect.w + 4, rect.h + 4, 10, 2.0, theme.accent_color);
             }

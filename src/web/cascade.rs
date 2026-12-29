@@ -234,7 +234,9 @@ pub fn style_document(dom: Dom, vw: i32, vh: i32) -> StyledDocument {
 
     let mut rules = parse_stylesheet(UA_CSS, Origin::UserAgent, 0);
     let mut order = rules.len() as u32;
-    for (css, media) in &dom.style_blocks {
+    // Scan live `<style>` elements so styles injected or edited by JavaScript
+    // are picked up on the next layout pass.
+    for (css, media) in &dom.live_style_blocks() {
         if !media_attr_allows(media.as_deref(), vw, vh) {
             continue;
         }
@@ -280,6 +282,12 @@ pub fn style_document(dom: Dom, vw: i32, vh: i32) -> StyledDocument {
         viewport_w: vw,
         viewport_h: vh,
     }
+}
+
+/// Compute styles from a borrowed DOM (used when scripts share the live DOM).
+/// The DOM is cloned into the returned [`StyledDocument`] for layout.
+pub fn style_document_ref(dom: &Dom, vw: i32, vh: i32) -> StyledDocument {
+    style_document(dom.clone(), vw, vh)
 }
 
 #[cfg(test)]

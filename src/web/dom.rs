@@ -5,10 +5,16 @@
 //! browsers do for content pages. Scripts and styles are not executed; style
 //! sheets are collected for the CSS engine and scripts are discarded.
 
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::{Cell, Ref, RefCell, RefMut};
 
 pub type NodeId = usize;
+pub type DomHandle = Rc<DomStore>;
+
+/// Upper bound on live DOM nodes when scripts create elements/text.
+pub const MAX_LIVE_DOM_NODES: usize = 16384;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr {
@@ -59,8 +65,11 @@ pub struct Dom {
     pub nodes: Vec<Node>,
     pub root: NodeId,
     pub title: String,
-    /// `(css_text, media_attribute)` pairs in document order.
+    /// `(css_text, media_attribute)` pairs in document order (parse-time cache;
+    /// the cascade rescans live `<style>` elements so JS style injection works).
     pub style_blocks: Vec<(String, Option<String>)>,
+    /// Raw inline `<script>` sources keyed by their script element node.
+    pub script_sources: Vec<(NodeId, String)>,
 }
 
 impl Dom {
@@ -83,6 +92,501 @@ impl Dom {
         self.find_first("body")
             .or_else(|| self.find_first("html"))
             .unwrap_or(self.root)
+    }
+
+    pub fn tag_of(&self, id: NodeId) -> Option<&str> {
+        self.nodes.get(id).and_then(|n| n.tag())
+    }
+
+    pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.parent)
+    }
+
+    /// Nearest Element ancestor (including `id` itself when it is an element).
+    pub fn nearest_element(&self, id: NodeId) -> Option<NodeId> {
+        let mut cur = Some(id);
+        let mut guard = 0usize;
+        while let Some(n) = cur {
+            guard += 1;
+            if guard > self.nodes.len() + 1 {
+                return None;
+            }
+            let node = self.nodes.get(n)?;
+            if matches!(node.kind, NodeKind::Element(_)) {
+                return Some(n);
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
+    /// Concatenated text of `id` and all descendants. Script elements expose
+    /// their raw inline source when they have no child text node.
+    pub fn text_content(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        let mut stack = alloc::vec![id];
+        while let Some(nid) = stack.pop() {
+            let Some(node) = self.nodes.get(nid) else { continue };
+            match &node.kind {
+                NodeKind::Text(t) => out.push_str(t),
+                NodeKind::Element(tag) => {
+                    if tag == "script" && node.children.is_empty() {
+                        if let Some((_, src)) = self.script_sources.iter().find(|(sid, _)| *sid == nid) {
+                            out.push_str(src);
+                        }
+                    }
+                    for &c in node.children.iter().rev() {
+                        stack.push(c);
+                    }
+                }
+                NodeKind::Document => {
+                    for &c in node.children.iter().rev() {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Replace an element's children with a single text node (or clear it).
+    pub fn set_text_content(&mut self, id: NodeId, text: &str) -> bool {
+        if id >= self.nodes.len() {
+            return false;
+        }
+        match &mut self.nodes[id].kind {
+            NodeKind::Text(existing) => {
+                *existing = text.to_string();
+                return true;
+            }
+            NodeKind::Document => return false,
+            NodeKind::Element(_) => {}
+        }
+        let children = core::mem::take(&mut self.nodes[id].children);
+        for c in children {
+            if let Some(n) = self.nodes.get_mut(c) {
+                n.parent = None;
+            }
+        }
+        if !text.is_empty() {
+            let tid = self.nodes.len();
+            if tid >= MAX_LIVE_DOM_NODES {
+                return false;
+            }
+            self.nodes.push(Node {
+                kind: NodeKind::Text(text.to_string()),
+                attrs: Vec::new(),
+                children: Vec::new(),
+                parent: Some(id),
+            });
+            self.nodes[id].children.push(tid);
+        }
+        true
+    }
+
+    pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
+        let Some(node) = self.nodes.get_mut(id) else { return };
+        let lower = name.to_ascii_lowercase();
+        if let Some(attr) = node.attrs.iter_mut().find(|a| a.name == lower) {
+            attr.value = value.to_string();
+        } else {
+            node.attrs.push(Attr {
+                name: lower,
+                value: value.to_string(),
+            });
+        }
+    }
+
+    pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {
+        let Some(node) = self.nodes.get_mut(id) else { return false };
+        let lower = name.to_ascii_lowercase();
+        let before = node.attrs.len();
+        node.attrs.retain(|a| a.name != lower);
+        node.attrs.len() != before
+    }
+
+    pub fn has_attribute(&self, id: NodeId, name: &str) -> bool {
+        self.nodes
+            .get(id)
+            .and_then(|n| n.attr(name))
+            .is_some()
+    }
+
+    /// Depth-first search for an element with matching `id` attribute.
+    pub fn get_element_by_id(&self, wanted: &str) -> Option<NodeId> {
+        let mut stack: Vec<NodeId> = self.nodes.get(self.root)?.children.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let node = self.nodes.get(id)?;
+            if let NodeKind::Element(_) = node.kind {
+                if node.attr("id") == Some(wanted) {
+                    return Some(id);
+                }
+            }
+            for &c in node.children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        None
+    }
+
+    fn walk_descendants(&self, root: NodeId, out: &mut Vec<NodeId>) {
+        let Some(node) = self.nodes.get(root) else { return };
+        let mut stack: Vec<NodeId> = node.children.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.nodes.get(id) else { continue };
+            if matches!(n.kind, NodeKind::Element(_)) {
+                out.push(id);
+            }
+            for &c in n.children.iter().rev() {
+                stack.push(c);
+            }
+        }
+    }
+
+    pub fn query_selector(&self, root: NodeId, selector: &str) -> Option<NodeId> {
+        let sels = super::css::parse_selector_list(selector);
+        if sels.is_empty() {
+            return None;
+        }
+        let mut ids = Vec::new();
+        self.walk_descendants(root, &mut ids);
+        for id in ids {
+            if sels.iter().any(|s| super::css::selector_matches(self, id, s)) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    pub fn query_selector_all(&self, root: NodeId, selector: &str) -> Vec<NodeId> {
+        let sels = super::css::parse_selector_list(selector);
+        if sels.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        self.walk_descendants(root, &mut ids);
+        let mut out = Vec::new();
+        for id in ids {
+            if out.len() >= 2048 {
+                break;
+            }
+            if sels.iter().any(|s| super::css::selector_matches(self, id, s)) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    pub fn matches_selector(&self, id: NodeId, selector: &str) -> bool {
+        if !matches!(self.nodes.get(id).map(|n| &n.kind), Some(NodeKind::Element(_))) {
+            return false;
+        }
+        let sels = super::css::parse_selector_list(selector);
+        sels.iter().any(|s| super::css::selector_matches(self, id, s))
+    }
+
+    pub fn elements_by_class(&self, class: &str) -> Vec<NodeId> {
+        let mut ids = Vec::new();
+        self.walk_descendants(self.root, &mut ids);
+        ids.into_iter()
+            .filter(|&id| self.nodes[id].has_class(class))
+            .take(2048)
+            .collect()
+    }
+
+    pub fn elements_by_tag(&self, tag: &str) -> Vec<NodeId> {
+        let lower = tag.to_ascii_lowercase();
+        let mut ids = Vec::new();
+        self.walk_descendants(self.root, &mut ids);
+        ids.into_iter()
+            .filter(|&id| self.nodes[id].tag() == Some(lower.as_str()))
+            .take(2048)
+            .collect()
+    }
+
+    /// Live `<style>` elements in document order as `(css, media)`.
+    pub fn live_style_blocks(&self) -> Vec<(String, Option<String>)> {
+        let mut ids = Vec::new();
+        self.walk_descendants(self.root, &mut ids);
+        let mut out = Vec::new();
+        for id in ids {
+            if self.nodes[id].tag() == Some("style") {
+                let media = self.nodes[id].attr("media").map(|s| s.to_string());
+                out.push((self.text_content(id), media));
+            }
+        }
+        out
+    }
+
+    pub fn is_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut cur = Some(node);
+        let mut guard = 0usize;
+        while let Some(id) = cur {
+            guard += 1;
+            if guard > self.nodes.len() + 1 {
+                return false;
+            }
+            if id == ancestor {
+                return true;
+            }
+            cur = self.nodes.get(id).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    pub fn detach_node(&mut self, node: NodeId) -> bool {
+        let Some(parent) = self.nodes.get(node).and_then(|n| n.parent) else { return false };
+        let changed = match self.nodes.get_mut(parent) {
+            Some(p) => {
+                let before = p.children.len();
+                p.children.retain(|&c| c != node);
+                p.children.len() != before
+            }
+            None => false,
+        };
+        if changed {
+            if let Some(n) = self.nodes.get_mut(node) {
+                n.parent = None;
+            }
+        }
+        changed
+    }
+
+    pub fn create_element(&mut self, tag: &str) -> Option<NodeId> {
+        if self.nodes.len() >= MAX_LIVE_DOM_NODES {
+            return None;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            kind: NodeKind::Element(tag.to_ascii_lowercase()),
+            attrs: Vec::new(),
+            children: Vec::new(),
+            parent: None,
+        });
+        Some(id)
+    }
+
+    pub fn create_text_node(&mut self, text: &str) -> Option<NodeId> {
+        if self.nodes.len() >= MAX_LIVE_DOM_NODES {
+            return None;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            kind: NodeKind::Text(text.to_string()),
+            attrs: Vec::new(),
+            children: Vec::new(),
+            parent: None,
+        });
+        Some(id)
+    }
+
+    pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        let len = self.nodes.len();
+        if parent >= len || child >= len || parent == child || child == 0 || parent == 0 {
+            return false;
+        }
+        if matches!(self.nodes[parent].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        if self.is_ancestor(child, parent) {
+            return false;
+        }
+        self.detach_node(child);
+        self.nodes[child].parent = Some(parent);
+        self.nodes[parent].children.push(child);
+        true
+    }
+
+    pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, reference: NodeId) -> bool {
+        let len = self.nodes.len();
+        if parent >= len || new_child >= len || reference >= len || parent == new_child {
+            return false;
+        }
+        let Some(initial_pos) = self.nodes[parent].children.iter().position(|&c| c == reference) else {
+            return self.append_child(parent, new_child);
+        };
+        if matches!(self.nodes[parent].kind, NodeKind::Text(_)) || new_child == 0 {
+            return false;
+        }
+        if new_child == reference {
+            return true;
+        }
+        if self.is_ancestor(new_child, parent) {
+            return false;
+        }
+        self.detach_node(new_child);
+        let pos = self.nodes[parent]
+            .children
+            .iter()
+            .position(|&c| c == reference)
+            .unwrap_or(initial_pos);
+        self.nodes[new_child].parent = Some(parent);
+        let len = self.nodes[parent].children.len();
+        self.nodes[parent].children.insert(pos.min(len), new_child);
+        true
+    }
+
+    pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        let Some(p) = self.nodes.get_mut(parent) else { return false };
+        let before = p.children.len();
+        p.children.retain(|&c| c != child);
+        if p.children.len() == before {
+            return false;
+        }
+        if let Some(n) = self.nodes.get_mut(child) {
+            n.parent = None;
+        }
+        true
+    }
+
+    fn clone_subtree_from(&mut self, src: &Dom, src_id: NodeId, parent: NodeId, depth: u8) -> Option<NodeId> {
+        if depth > 64 || self.nodes.len() >= MAX_LIVE_DOM_NODES {
+            return None;
+        }
+        let node = src.nodes.get(src_id)?;
+        if !matches!(node.kind, NodeKind::Element(_) | NodeKind::Text(_)) {
+            return None;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            kind: node.kind.clone(),
+            attrs: node.attrs.clone(),
+            children: Vec::new(),
+            parent: Some(parent),
+        });
+        self.nodes[parent].children.push(id);
+        for &c in &node.children {
+            if self.clone_subtree_from(src, c, id, depth + 1).is_none() {
+                break;
+            }
+        }
+        Some(id)
+    }
+
+    /// Replace an element's children from an HTML fragment (innerHTML setter).
+    pub fn set_inner_html(&mut self, id: NodeId, html: &str) -> bool {
+        if id >= self.nodes.len() || matches!(self.nodes[id].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        let src = parse_html(html);
+        let src_body = src.body();
+        let src_children: Vec<NodeId> = src.nodes.get(src_body).map(|n| n.children.clone()).unwrap_or_default();
+        let old = core::mem::take(&mut self.nodes[id].children);
+        for c in old {
+            if let Some(n) = self.nodes.get_mut(c) {
+                n.parent = None;
+            }
+        }
+        for c in src_children {
+            if self.clone_subtree_from(&src, c, id, 0).is_none() {
+                break;
+            }
+        }
+        true
+    }
+
+    pub fn inner_html(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        if let Some(node) = self.nodes.get(id) {
+            for &c in &node.children {
+                self.serialize_node(c, &mut out, 0);
+            }
+        }
+        out
+    }
+
+    fn serialize_node(&self, id: NodeId, out: &mut String, depth: u8) {
+        if depth > 64 {
+            return;
+        }
+        let Some(node) = self.nodes.get(id) else { return };
+        match &node.kind {
+            NodeKind::Text(t) => escape_html_into(t, out),
+            NodeKind::Element(tag) => {
+                out.push('<');
+                out.push_str(tag);
+                for a in &node.attrs {
+                    out.push(' ');
+                    out.push_str(&a.name);
+                    out.push_str("=\"");
+                    escape_attr_into(&a.value, out);
+                    out.push('"');
+                }
+                out.push('>');
+                for &c in &node.children {
+                    self.serialize_node(c, out, depth + 1);
+                }
+                if !VOID_TAGS.contains(&tag.as_str()) {
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+            NodeKind::Document => {}
+        }
+    }
+}
+
+fn escape_html_into(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn escape_attr_into(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Shared, revision-tracked DOM handle used by the JS runtime, the browser
+/// script cache and the layout cache. Every mutable borrow bumps `revision`
+/// so the browser knows when to rebuild its display list.
+#[derive(Debug)]
+pub struct DomStore {
+    inner: RefCell<Dom>,
+    revision: Cell<u64>,
+}
+
+impl DomStore {
+    pub fn new(dom: Dom) -> Rc<Self> {
+        Rc::new(Self {
+            inner: RefCell::new(dom),
+            revision: Cell::new(0),
+        })
+    }
+
+    pub fn borrow(&self) -> Ref<'_, Dom> {
+        self.inner.borrow()
+    }
+
+    pub fn borrow_mut(&self) -> RefMut<'_, Dom> {
+        self.revision.set(self.revision.get().wrapping_add(1));
+        self.inner.borrow_mut()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.get()
+    }
+
+    pub fn touch(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    pub fn replace_dom(&self, dom: Dom) {
+        *self.inner.borrow_mut() = dom;
+        self.touch();
     }
 }
 
@@ -350,6 +854,7 @@ struct Parser<'a> {
     stack: Vec<NodeId>,
     title: String,
     style_blocks: Vec<(String, Option<String>)>,
+    script_sources: Vec<(NodeId, String)>,
     body: Option<NodeId>,
     head: Option<NodeId>,
     html: Option<NodeId>,
@@ -371,6 +876,7 @@ impl<'a> Parser<'a> {
             stack: alloc::vec![0],
             title: String::new(),
             style_blocks: Vec::new(),
+            script_sources: Vec::new(),
             body: None,
             head: None,
             html: None,
@@ -641,6 +1147,12 @@ impl<'a> Parser<'a> {
                 "style" => {
                     let media = self.nodes[id].attr("media").map(|s| s.to_string());
                     self.style_blocks.push((raw.to_string(), media));
+                    // Keep the CSS text on the style element so JS can read or
+                    // mutate it and the cascade can rescan live style elements.
+                    self.append_text(id, raw);
+                }
+                "script" => {
+                    self.script_sources.push((id, raw.to_string()));
                 }
                 "title" => {
                     if self.title.is_empty() {
@@ -818,6 +1330,7 @@ pub fn parse_html(html: &str) -> Dom {
         root: 0,
         title: core::mem::take(&mut p.title),
         style_blocks: core::mem::take(&mut p.style_blocks),
+        script_sources: core::mem::take(&mut p.script_sources),
     }
 }
 

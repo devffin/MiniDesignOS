@@ -114,9 +114,18 @@ fn layout_name(layout: Layout) -> &'static str {
 
 core::arch::global_asm!(
     ".intel_syntax noprefix",
+    // Dedicated 512 KiB kernel stack: the JS interpreter and parser recurse
+    // (bounded by explicit depth limits) and need a known stack budget instead
+    // of relying on whatever stack the bootloader hands over.
+    ".section .bss",
+    ".align 16",
+    "kernel_stack_bottom:",
+    "   .skip 524288",
+    "kernel_stack_top:",
     ".section .text",
     ".global _start",
     "_start:",
+    "   lea rsp, [rip + kernel_stack_top]",
     "   cld",
     "   mov rax, cr0",
     "   and ax, 0xFFFB",

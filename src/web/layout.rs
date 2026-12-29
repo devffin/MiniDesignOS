@@ -20,6 +20,8 @@ use crate::gfx::font::{self, FontId};
 pub struct LinkRegion {
     pub rect: Rect,
     pub href: String,
+    /// Element that produced this link (used as JS event target).
+    pub node: NodeId,
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +47,8 @@ pub struct PaintBox {
     pub rect: Rect,
     pub style: ComputedStyle,
     pub kind: PaintKind,
+    /// DOM element targeted by pointer hit-testing (0 = document root).
+    pub node: NodeId,
 }
 
 #[derive(Clone, Debug)]
@@ -812,6 +816,7 @@ impl<'a> Engine<'a> {
             rect: Rect::new(0, 0, border_w, border_h),
             style: visual,
             kind: PaintKind::Placeholder { label, font, color },
+            node,
         };
         let mut fragment = Fragment { boxes: vec![box_paint], links: Vec::new() };
         if let Some(h) = element_href(self.doc, node).or(href) {
@@ -819,6 +824,7 @@ impl<'a> Engine<'a> {
                 fragment.links.push(LinkRegion {
                     rect: Rect::new(0, 0, border_w, border_h),
                     href: h.to_string(),
+                    node,
                 });
             }
         }
@@ -950,6 +956,7 @@ impl<'a> Engine<'a> {
             rect: Rect::new(0, 0, border_w, border_h),
             style: visual,
             kind: PaintKind::Box,
+            node,
         };
         let mut boxes = Vec::with_capacity(child_fragment.boxes.len() + 1);
         boxes.push(own);
@@ -961,6 +968,7 @@ impl<'a> Engine<'a> {
                 links.push(LinkRegion {
                     rect: Rect::new(0, 0, border_w, border_h),
                     href: h.to_string(),
+                    node,
                 });
             }
         }
@@ -1113,6 +1121,7 @@ impl<'a> Engine<'a> {
                             line_through: false,
                             baseline_off: font.baseline_offset(lh),
                         },
+                        node: child,
                     });
                 }
             }
@@ -2064,6 +2073,7 @@ struct InlineAtomic {
     border_w: i32,
     border_h: i32,
     margin: [i32; 4],
+    node: NodeId,
 }
 
 impl InlineAtomic {
@@ -2081,11 +2091,13 @@ enum Piece {
         w: i32,
         style: ComputedStyle,
         href: Option<String>,
+        node: NodeId,
     },
     Space {
         w: i32,
         normal: bool,
         href: Option<String>,
+        node: NodeId,
     },
     Break,
     Atomic {
@@ -2111,6 +2123,7 @@ impl<'a> Engine<'a> {
         raw: &str,
         style: &ComputedStyle,
         href: Option<&str>,
+        node: NodeId,
         pieces: &mut Vec<Piece>,
     ) {
         if raw.is_empty() {
@@ -2131,6 +2144,7 @@ impl<'a> Engine<'a> {
                     w: *word_w,
                     style: *style,
                     href: href.map(str::to_string),
+                    node,
                 });
                 *word_w = 0;
             }
@@ -2146,6 +2160,7 @@ impl<'a> Engine<'a> {
                         w: space_w,
                         normal: true,
                         href: href.map(str::to_string),
+                        node,
                     });
                     pending_normal_space = true;
                 }
@@ -2158,6 +2173,7 @@ impl<'a> Engine<'a> {
                         w: space_w,
                         normal: false,
                         href: href.map(str::to_string),
+                        node,
                     });
                     pending_normal_space = false;
                 } else if !pending_normal_space {
@@ -2165,6 +2181,7 @@ impl<'a> Engine<'a> {
                         w: space_w,
                         normal: true,
                         href: href.map(str::to_string),
+                        node,
                     });
                     pending_normal_space = true;
                 }
@@ -2194,7 +2211,8 @@ impl<'a> Engine<'a> {
                 if style.display == Display::None {
                     return;
                 }
-                self.tokenize_text(raw, &style, inherited_href, pieces);
+                let click_node = self.doc.dom.nearest_element(id).unwrap_or(id);
+                self.tokenize_text(raw, &style, inherited_href, click_node, pieces);
             }
             NodeKind::Document => {}
             NodeKind::Element(_) => {
@@ -2233,6 +2251,7 @@ impl<'a> Engine<'a> {
                     border_w: r.border_w,
                     border_h: r.border_h,
                     margin: r.margin,
+                    node: id,
                 };
                 let outer_href = if element_href(self.doc, id).is_some() {
                     href_string.clone()
@@ -2266,11 +2285,13 @@ enum LineItem {
         w: i32,
         style: ComputedStyle,
         href: Option<String>,
+        node: NodeId,
     },
     Space {
         w: i32,
         normal: bool,
         href: Option<String>,
+        node: NodeId,
     },
     Atomic {
         atom: InlineAtomic,
@@ -2350,7 +2371,7 @@ impl<'a> Engine<'a> {
 
         for piece in pieces {
             match piece {
-                Piece::Word { text, w, style, href } => {
+                Piece::Word { text, w, style, href, node } => {
                     let wrap = style.white_space.allows_wrap();
                     if wrap && has_content && cur_w + w > max_w {
                         flush_built_line(&mut lines, &mut cur, &mut cur_w, &mut has_content, para_style, false, max_w);
@@ -2370,6 +2391,7 @@ impl<'a> Engine<'a> {
                                     w: chunk_w,
                                     style,
                                     href: href.clone(),
+                                    node,
                                 });
                                 cur_w = chunk_w;
                                 has_content = true;
@@ -2380,17 +2402,17 @@ impl<'a> Engine<'a> {
                             chunk_w += adv;
                         }
                         if !chunk.is_empty() {
-                            cur.push(LineItem::Text { text: chunk, w: chunk_w, style, href });
+                            cur.push(LineItem::Text { text: chunk, w: chunk_w, style, href, node });
                             cur_w += chunk_w;
                             has_content = true;
                         }
                     } else {
-                        cur.push(LineItem::Text { text, w, style, href });
+                        cur.push(LineItem::Text { text, w, style, href, node });
                         cur_w += w;
                         has_content = true;
                     }
                 }
-                Piece::Space { w, normal, href } => {
+                Piece::Space { w, normal, href, node } => {
                     if normal {
                         // Leading and duplicate collapsible spaces are dropped.
                         if !has_content {
@@ -2400,7 +2422,7 @@ impl<'a> Engine<'a> {
                             continue;
                         }
                     }
-                    cur.push(LineItem::Space { w, normal, href });
+                    cur.push(LineItem::Space { w, normal, href, node });
                     cur_w += w;
                 }
                 Piece::Break => {
@@ -2425,6 +2447,7 @@ impl<'a> Engine<'a> {
         let mut y = 0i32;
         struct ActiveLink {
             href: String,
+            node: NodeId,
             left: i32,
             right: i32,
             top: i32,
@@ -2437,6 +2460,7 @@ impl<'a> Engine<'a> {
                 links.push(LinkRegion {
                     rect: Rect::new(a.left, a.top, w, h),
                     href: a.href,
+                    node: a.node,
                 });
             }
         }
@@ -2444,6 +2468,7 @@ impl<'a> Engine<'a> {
             links: &mut Vec<LinkRegion>,
             active: &mut Option<ActiveLink>,
             href: Option<String>,
+            node: NodeId,
             left: i32,
             right: i32,
             top: i32,
@@ -2465,6 +2490,7 @@ impl<'a> Engine<'a> {
             flush_link(links, active);
             *active = Some(ActiveLink {
                 href: h,
+                node,
                 left,
                 right,
                 top,
@@ -2482,7 +2508,7 @@ impl<'a> Engine<'a> {
             let mut active_link: Option<ActiveLink> = None;
             for item in line.items {
                 match item {
-                    LineItem::Text { text, w, style, href } => {
+                    LineItem::Text { text, w, style, href, node } => {
                         if w > 0 && !text.is_empty() {
                             let font = style.font_id();
                             boxes.push(PaintBox {
@@ -2496,13 +2522,14 @@ impl<'a> Engine<'a> {
                                     line_through: style.line_through,
                                     baseline_off: font.baseline_offset(line_h),
                                 },
+                                node,
                             });
-                            extend_link(&mut links, &mut active_link, href, x, x + w, y, y + line_h);
+                            extend_link(&mut links, &mut active_link, href, node, x, x + w, y, y + line_h);
                         }
                         x += w;
                     }
-                    LineItem::Space { w, href, .. } => {
-                        extend_link(&mut links, &mut active_link, href, x, x + w, y, y + line_h);
+                    LineItem::Space { w, href, node, .. } => {
+                        extend_link(&mut links, &mut active_link, href, node, x, x + w, y, y + line_h);
                         x += w;
                     }
                     LineItem::Atomic { mut atom, href } => {
@@ -2513,11 +2540,13 @@ impl<'a> Engine<'a> {
                         let fy = oy + atom.margin[0];
                         atom.fragment.translate(fx, fy);
                         boxes.extend(atom.fragment.boxes);
+                        let atom_node = atom.node;
                         links.extend(atom.fragment.links);
                         extend_link(
                             &mut links,
                             &mut active_link,
                             href,
+                            atom_node,
                             x,
                             x + outer_w,
                             oy,

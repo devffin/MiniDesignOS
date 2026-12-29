@@ -6,6 +6,8 @@
 *.iso
 *.ppm
 *.png
+!examples/nettest/assets/*.png
+!src/image/testdata/*.png
 *.log
 /iso_test/
 .DS_Store

@@ -6,6 +6,7 @@
 //! scroll offset when painting.
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,6 +16,7 @@ use super::dom::{NodeId, NodeKind};
 use super::style::*;
 use crate::gfx::canvas::Rect;
 use crate::gfx::font::{self, FontId};
+use crate::image::{Image, ImageMap};
 
 #[derive(Clone, Debug)]
 pub struct LinkRegion {
@@ -39,6 +41,12 @@ pub enum PaintKind {
         label: String,
         font: FontId,
         color: Rgba,
+    },
+    /// Decoded image painted inside the element's content box.
+    Image {
+        image: Rc<Image>,
+        /// Content box in document coordinates (translated with the box).
+        content: Rect,
     },
 }
 
@@ -75,6 +83,10 @@ impl Fragment {
         for b in &mut self.boxes {
             b.rect.x += dx;
             b.rect.y += dy;
+            if let PaintKind::Image { content, .. } = &mut b.kind {
+                content.x += dx;
+                content.y += dy;
+            }
         }
         for l in &mut self.links {
             l.rect.x += dx;
@@ -232,9 +244,20 @@ fn element_href<'a>(doc: &'a StyledDocument, node: NodeId) -> Option<&'a str> {
     None
 }
 
-/// Build the layout tree for a styled document.
+/// Build the layout tree for a styled document (images stay placeholders).
 pub fn build_layout(doc: &StyledDocument) -> Layout {
-    let engine = Engine { doc };
+    build_layout_inner(doc, None, "")
+}
+
+/// Build the layout tree using decoded images from `images`. `<img src>` values
+/// are resolved against `base_url` into the same canonical keys as the map
+/// (or matched verbatim for `data:` URIs and when `base_url` is empty).
+pub fn build_layout_with_images(doc: &StyledDocument, images: &ImageMap, base_url: &str) -> Layout {
+    build_layout_inner(doc, Some(images), base_url)
+}
+
+fn build_layout_inner(doc: &StyledDocument, images: Option<&ImageMap>, base_url: &str) -> Layout {
+    let engine = Engine { doc, images, base_url };
     let vw = doc.viewport_w.max(1);
     let vh = doc.viewport_h.max(1);
     let html = doc.dom.find_first("html").unwrap_or(doc.dom.root);
@@ -294,6 +317,8 @@ pub fn build_layout(doc: &StyledDocument) -> Layout {
 
 struct Engine<'a> {
     doc: &'a StyledDocument,
+    images: Option<&'a ImageMap>,
+    base_url: &'a str,
 }
 
 // ---------------------------------------------------------------------------
@@ -615,26 +640,83 @@ impl<'a> Engine<'a> {
         inner.max(block_max)
     }
 
+    fn lookup_image(&self, node: NodeId) -> Option<Rc<Image>> {
+        let images = self.images?;
+        let n = &self.doc.dom.nodes[node];
+        let src = n.attr("src")?.trim();
+        if src.is_empty() {
+            return None;
+        }
+        let key = if crate::image::starts_with_data_scheme(src) || self.base_url.is_empty() {
+            src.to_string()
+        } else {
+            crate::image::resolve_image_key(self.base_url, src)?
+        };
+        images.get(&key).cloned()
+    }
+
+    fn image_natural_size(&self, node: NodeId) -> Option<(i64, i64)> {
+        self.lookup_image(node)
+            .map(|img| (img.width.max(1) as i64, img.height.max(1) as i64))
+    }
+
     fn image_intrinsic_size(&self, node: NodeId, style: &ComputedStyle, cb_w: i32) -> (i32, i32) {
         let n = &self.doc.dom.nodes[node];
         let bm = resolve_box_model(style, cb_w);
         let extra_x = bm.extra_x;
         let extra_y = bm.extra_y;
-        let mut w = if let Some(v) = resolve_len_opt(style.width, cb_w) {
-            if style.border_box { v } else { v + extra_x }
+        let natural = self.image_natural_size(node);
+        let css_w = resolve_len_opt(style.width, cb_w);
+        let css_h = resolve_len_opt(style.height, 0);
+        let attr_w = parse_attr_dim(n, "width");
+        let attr_h = parse_attr_dim(n, "height");
+        let req_w = css_w
+            .map(|v| if style.border_box { (v - extra_x).max(0) } else { v.max(0) })
+            .or(attr_w);
+        let req_h = css_h
+            .map(|v| if style.border_box { (v - extra_y).max(0) } else { v.max(0) })
+            .or(attr_h);
+        let explicit_w = css_w.is_some() || attr_w.is_some();
+        let explicit_h = css_h.is_some() || attr_h.is_some();
+        let (content_w, content_h) = if let Some((nw, nh)) = natural {
+            match (req_w, req_h) {
+                (Some(w), Some(h)) => (w.max(1), h.max(1)),
+                (Some(w), None) => {
+                    let w = w.max(1) as i64;
+                    (w as i32, (((w * nh + nw / 2) / nw).max(1)) as i32)
+                }
+                (None, Some(h)) => {
+                    let h = h.max(1) as i64;
+                    ((((h * nw + nh / 2) / nh).max(1)) as i32, h as i32)
+                }
+                (None, None) => (nw as i32, nh as i32),
+            }
         } else {
-            parse_attr_dim(n, "width").unwrap_or(140) + extra_x
+            (req_w.unwrap_or(140).max(1), req_h.unwrap_or(90).max(1))
         };
-        let mut h = if let Some(v) = resolve_len_opt(style.height, 0) {
-            if style.border_box { v } else { v + extra_y }
-        } else {
-            parse_attr_dim(n, "height").unwrap_or(90) + extra_y
-        };
+        let mut w = (content_w + extra_x).max(2);
+        let mut h = (content_h + extra_y).max(2);
         let (min_w, max_w) = box_limits(style, cb_w, extra_x);
-        w = clamp_border_width(w, min_w, max_w, extra_x);
+        let clamped_w = clamp_border_width(w, min_w, max_w, extra_x);
+        if let Some((nw, nh)) = natural {
+            if clamped_w != w && !explicit_h {
+                let cw = (clamped_w - extra_x).max(1) as i64;
+                let ch = (((cw * nh + nw / 2) / nw).max(1)) as i32;
+                h = (ch + extra_y).max(2);
+            }
+        }
+        w = clamped_w;
         if let Some(mh) = resolve_len_opt(style.max_height, 0) {
             let mx = if style.border_box { mh.max(extra_y) } else { mh.max(0) + extra_y };
-            h = h.min(mx);
+            let new_h = h.min(mx);
+            if let Some((nw, nh)) = natural {
+                if new_h != h && !explicit_w {
+                    let ch = (new_h - extra_y).max(1) as i64;
+                    let cw = (((ch * nw + nh / 2) / nh).max(1)) as i32;
+                    w = clamp_border_width(cw + extra_x, min_w, max_w, extra_x);
+                }
+            }
+            h = new_h;
         }
         if let Some(mh) = resolve_len_opt(style.min_height, 0) {
             let mn = if style.border_box { mh.max(extra_y) } else { mh.max(0) + extra_y };
@@ -776,46 +858,78 @@ impl<'a> Engine<'a> {
         href: Option<&str>,
     ) -> BlockResult {
         let n = &self.doc.dom.nodes[node];
-        let (_, natural_h) = self.image_intrinsic_size(node, style, bm.extra_x + border_w);
-        let mut content_h = (natural_h - bm.extra_y).max(0);
-        let mut border_h = content_h + bm.extra_y;
+        let extra_x = bm.extra_x;
+        let extra_y = bm.extra_y;
+        let image = self.lookup_image(node);
+        let natural = image
+            .as_ref()
+            .map(|img| (img.width.max(1) as i64, img.height.max(1) as i64));
+        let content_w = (border_w - extra_x).max(0);
+        let attr_h = parse_attr_dim(n, "height");
+        let css_h = resolve_len_opt(style.height, 0);
+        let req_h = css_h
+            .map(|v| if style.border_box { (v - extra_y).max(0) } else { v.max(0) })
+            .or(attr_h);
+        let mut content_h = if let (Some(_), Some(h)) = (natural, req_h) {
+            h.max(1)
+        } else if let Some((nw, nh)) = natural {
+            // Derive the height from the final used width so images keep their
+            // natural aspect ratio (width:100%, max-width, flex/grid stretch).
+            let cw = content_w.max(1) as i64;
+            (((cw * nh + nw / 2) / nw).max(1)) as i32
+        } else {
+            let (_, natural_h) = self.image_intrinsic_size(node, style, extra_x + border_w);
+            (natural_h - extra_y).max(0)
+        };
+        let mut border_h = content_h + extra_y;
         // Explicit CSS height and min/max apply directly for replaced boxes.
-        let (explicit, min_b, max_b) = self.height_limits(style, None, bm.extra_y);
+        let (explicit, min_b, max_b) = self.height_limits(style, None, extra_y);
         if let Some(hb) = explicit {
             border_h = border_h.max(hb);
-            content_h = (border_h - bm.extra_y).max(0);
+            content_h = (border_h - extra_y).max(0);
         }
-        if min_b > bm.extra_y {
+        if min_b > extra_y {
             border_h = border_h.max(min_b);
-            content_h = (border_h - bm.extra_y).max(0);
+            content_h = (border_h - extra_y).max(0);
         }
         if let Some(mx) = max_b {
-            border_h = border_h.min(mx.max(bm.extra_y).max(2));
-            content_h = (border_h - bm.extra_y).max(0);
+            border_h = border_h.min(mx.max(extra_y).max(2));
+            content_h = (border_h - extra_y).max(0);
         }
 
+        let kind = if let Some(img) = image {
+            PaintKind::Image {
+                image: img,
+                content: Rect::new(content_x, content_y, content_w, content_h.max(0)),
+            }
+        } else {
+            let alt = n.attr("alt").or_else(|| n.attr("title")).unwrap_or("").trim();
+            let label = shape_text(alt, style);
+            let font = if border_h < 40 { FontId::Tiny } else { style.font_id() };
+            let color = Rgba::rgb(0x7d, 0x75, 0x68);
+            PaintKind::Placeholder { label, font, color }
+        };
         let mut visual = visual_style(style);
-        if visual.background.a == 0 && visual.gradient.is_none() {
-            visual.background = Rgba::rgb(0xe9, 0xe4, 0xdb);
-        }
-        for i in 0..4 {
-            if visual.border_width[i] == 0 {
-                visual.border_width[i] = 1;
-                visual.border_style[i] = BorderStyle::Solid;
-                visual.border_color[i] = Rgba::rgb(0xcf, 0xc7, 0xb9);
+        if matches!(kind, PaintKind::Placeholder { .. }) {
+            // Missing or undecoded image: draw the beige caption card.
+            if visual.background.a == 0 && visual.gradient.is_none() {
+                visual.background = Rgba::rgb(0xe9, 0xe4, 0xdb);
+            }
+            for i in 0..4 {
+                if visual.border_width[i] == 0 {
+                    visual.border_width[i] = 1;
+                    visual.border_style[i] = BorderStyle::Solid;
+                    visual.border_color[i] = Rgba::rgb(0xcf, 0xc7, 0xb9);
+                }
+            }
+            if visual.border_radius == 0 {
+                visual.border_radius = 6;
             }
         }
-        if visual.border_radius == 0 {
-            visual.border_radius = 6;
-        }
-        let alt = n.attr("alt").or_else(|| n.attr("title")).unwrap_or("").trim();
-        let label = shape_text(alt, style);
-        let font = if border_h < 40 { FontId::Tiny } else { style.font_id() };
-        let color = Rgba::rgb(0x7d, 0x75, 0x68);
         let box_paint = PaintBox {
             rect: Rect::new(0, 0, border_w, border_h),
             style: visual,
-            kind: PaintKind::Placeholder { label, font, color },
+            kind,
             node,
         };
         let mut fragment = Fragment { boxes: vec![box_paint], links: Vec::new() };
@@ -869,12 +983,15 @@ impl<'a> Engine<'a> {
         if tag == "img" {
             let mut res = self.layout_image_block(node, &style, &bm, border_w, content_x, content_y, active_href);
             if let Some(fh) = forced_h {
-                let border_h = (fh.max(res.border_h) - 0).max(res.border_h);
+                let border_h = fh.max(res.border_h);
                 if border_h != res.border_h {
                     res.border_h = border_h;
                     res.content_h = (border_h - bm.extra_y).max(0);
                     if let Some(b) = res.fragment.boxes.first_mut() {
                         b.rect.h = border_h;
+                        if let PaintKind::Image { content, .. } = &mut b.kind {
+                            content.h = res.content_h;
+                        }
                     }
                 }
             }
@@ -2570,7 +2687,7 @@ impl<'a> Engine<'a> {
 mod tests {
     use super::*;
     use crate::web::paint::link_at;
-    use crate::web::render_document;
+    use crate::web::{render_document, render_document_with_images};
 
     fn texts(layout: &Layout) -> Vec<String> {
         layout
@@ -2722,6 +2839,109 @@ mod tests {
         assert!(all_text(&layout).contains("Avant"));
     }
 
+    fn solid_image(w: u32, h: u32, rgba: [u8; 4]) -> Rc<Image> {
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            pixels.extend_from_slice(&rgba);
+        }
+        Rc::new(Image::new(w, h, pixels).unwrap())
+    }
+
+    fn find_image_box(layout: &Layout) -> &PaintBox {
+        layout
+            .boxes
+            .iter()
+            .find(|b| matches!(b.kind, PaintKind::Image { .. }))
+            .expect("painted image box")
+    }
+
+    #[test]
+    fn decoded_images_use_natural_size_and_keep_aspect_ratio() {
+        let mut map = ImageMap::new();
+        map.insert(
+            "http://example.test/gallery/assets/pic.png".to_string(),
+            solid_image(320, 180, [200, 100, 50, 255]),
+        );
+        let base = "http://example.test/gallery/index.html";
+
+        // No dimensions: natural 320x180, no placeholder label.
+        let html = "<html><head><style>body{margin:0}</style></head><body><img src=\"assets/pic.png\" alt=\"Photo\"></body></html>";
+        let layout = render_document_with_images(html, 800, 600, &map, base);
+        let b = find_image_box(&layout);
+        assert_eq!((b.rect.w, b.rect.h), (320, 180), "rect {:?}", b.rect);
+        assert!(all_text(&layout).is_empty(), "real image must not draw a caption");
+        match &b.kind {
+            PaintKind::Image { image, content } => {
+                assert_eq!((image.width, image.height), (320, 180));
+                assert_eq!(content.w, 320);
+                assert_eq!(content.h, 180);
+                assert_eq!((content.x, content.y), (b.rect.x, b.rect.y));
+            }
+            _ => unreachable!(),
+        }
+
+        // Width attribute only: height scales proportionally (160 -> 90).
+        let html = "<html><head><style>body{margin:0}</style></head><body><img src=\"assets/pic.png\" width=\"160\"></body></html>";
+        let layout = render_document_with_images(html, 800, 600, &map, base);
+        let b = find_image_box(&layout);
+        assert_eq!((b.rect.w, b.rect.h), (160, 90), "rect {:?}", b.rect);
+
+        // CSS width only: height scales proportionally (300 -> 169).
+        let html = "<html><head><style>body{margin:0} img{width:300px}</style></head><body><img src=\"assets/pic.png\"></body></html>";
+        let layout = render_document_with_images(html, 800, 600, &map, base);
+        let b = find_image_box(&layout);
+        assert_eq!(b.rect.w, 300);
+        assert!((b.rect.h - 169).abs() <= 1, "height {} should be ~169", b.rect.h);
+
+        // CSS height only: width scales proportionally (40 -> 71).
+        let html = "<html><head><style>body{margin:0} img{height:40px}</style></head><body><img src=\"assets/pic.png\"></body></html>";
+        let layout = render_document_with_images(html, 800, 600, &map, base);
+        let b = find_image_box(&layout);
+        assert_eq!(b.rect.h, 40);
+        assert!((b.rect.w - 71).abs() <= 1, "width {} should be ~71", b.rect.w);
+
+        // max-width:100% shrinks a fixed-width container and keeps the ratio.
+        let html = "<html><head><style>body{margin:0}.box{width:200px}img{max-width:100%}</style></head><body><div class=\"box\"><img src=\"assets/pic.png\"></div></body></html>";
+        let layout = render_document_with_images(html, 800, 600, &map, base);
+        let b = find_image_box(&layout);
+        assert_eq!((b.rect.w, b.rect.h), (200, 113), "rect {:?}", b.rect);
+
+        // Both dimensions: exact box, no ratio adjustment.
+        let html = "<html><head><style>body{margin:0}</style></head><body><img src=\"assets/pic.png\" width=\"120\" height=\"60\"></body></html>";
+        let layout = render_document_with_images(html, 800, 600, &map, base);
+        let b = find_image_box(&layout);
+        assert_eq!((b.rect.w, b.rect.h), (120, 60));
+
+        // Inline image: the content rect follows the box when moved to its line.
+        let html = "<html><head><style>body{margin:0}</style></head><body><p>Texte <img src=\"assets/pic.png\" width=\"64\"> suite</p></body></html>";
+        let layout = render_document_with_images(html, 800, 600, &map, base);
+        let b = find_image_box(&layout);
+        assert_eq!((b.rect.w, b.rect.h), (64, 36));
+        match &b.kind {
+            PaintKind::Image { content, .. } => {
+                assert_eq!((content.x, content.y), (b.rect.x, b.rect.y));
+                assert_eq!((content.w, content.h), (64, 36));
+            }
+            _ => unreachable!(),
+        }
+        assert!(all_text(&layout).contains("Texte") && all_text(&layout).contains("suite"));
+
+        // Unresolvable or unknown image keeps the placeholder caption.
+        let html = "<html><head><style>body{margin:0}</style></head><body><img src=\"assets/missing.png\" alt=\"Absent\"></body></html>";
+        let layout = render_document_with_images(html, 800, 600, &map, base);
+        assert!(layout.boxes.iter().any(|b| matches!(&b.kind, PaintKind::Placeholder { label, .. } if label == "Absent")));
+        assert!(!layout.boxes.iter().any(|b| matches!(b.kind, PaintKind::Image { .. })));
+
+        // data: URIs are matched verbatim against the map.
+        let data_uri = "data:image/png;base64,AAAA";
+        let mut data_map = ImageMap::new();
+        data_map.insert(data_uri.to_string(), solid_image(24, 24, [10, 20, 30, 255]));
+        let html = format!("<html><head><style>body{{margin:0}}</style></head><body><img src=\"{}\"></body></html>", data_uri);
+        let layout = render_document_with_images(&html, 400, 300, &data_map, base);
+        let b = find_image_box(&layout);
+        assert_eq!((b.rect.w, b.rect.h), (24, 24));
+    }
+
     #[test]
     fn local_example_page_renders_sections_and_links() {
         let html = include_str!("../../examples/nettest/index.html");
@@ -2744,6 +2964,70 @@ mod tests {
             .filter(|b| matches!(b.kind, PaintKind::Box) && b.style.background == Rgba::rgb(0xff, 0xfd, 0xf8) && b.rect.w > 180 && b.rect.w < 250 && b.rect.h < 160)
             .collect();
         assert!(cards.len() >= 3, "card boxes: {:?}", cards.len());
+    }
+
+    #[test]
+    fn example_gallery_renders_demo_images_at_aspect_ratio() {
+        let html = include_str!("../../examples/nettest/index.html");
+        let base = "http://10.0.2.2:8000/index.html";
+        let mut images = ImageMap::new();
+        for src in crate::net::assets::extract_image_srcs(html) {
+            let Some(key) = crate::image::resolve_image_key(base, &src) else {
+                continue;
+            };
+            let bytes: Option<Vec<u8>> = if crate::image::starts_with_data_scheme(&src) {
+                crate::image::decode_data_uri(&src).ok().map(|(b, _)| b)
+            } else {
+                let name = src.rsplit('/').next().unwrap_or("");
+                match name {
+                    "logo.png" => Some(include_bytes!("../../examples/nettest/assets/logo.png").to_vec()),
+                    "photo.jpg" => Some(include_bytes!("../../examples/nettest/assets/photo.jpg").to_vec()),
+                    "anim.gif" => Some(include_bytes!("../../examples/nettest/assets/anim.gif").to_vec()),
+                    "icon.bmp" => Some(include_bytes!("../../examples/nettest/assets/icon.bmp").to_vec()),
+                    "favicon.ico" => Some(include_bytes!("../../examples/nettest/assets/favicon.ico").to_vec()),
+                    "badge.mdi" => Some(include_bytes!("../../examples/nettest/assets/badge.mdi").to_vec()),
+                    _ => None,
+                }
+            };
+            if let Some(bytes) = bytes {
+                let (image, _) = crate::image::decode_with_format(&bytes).expect("decode demo asset");
+                images.insert(key, Rc::new(image));
+            }
+        }
+        assert_eq!(images.len(), 7, "6 files + data URI");
+        let layout = render_document_with_images(html, 826, 409, &images, base);
+        let image_boxes: Vec<&PaintBox> = layout
+            .boxes
+            .iter()
+            .filter(|b| matches!(b.kind, PaintKind::Image { .. }))
+            .collect();
+        assert_eq!(image_boxes.len(), 7, "every demo image painted");
+        assert!(layout.boxes.iter().any(
+            |b| matches!(&b.kind, PaintKind::Placeholder { label, .. } if label == "Image absente")
+        ));
+        let photo = image_boxes
+            .iter()
+            .find(|b| matches!(&b.kind, PaintKind::Image { image, .. } if (image.width, image.height) == (320, 180)))
+            .expect("photo.jpg box");
+        match &photo.kind {
+            PaintKind::Image { content, .. } => {
+                assert!(content.w <= 305 && content.w > 260, "photo content {:?}", content);
+                let expected_h = (content.w as i64 * 180 + 160) / 320;
+                assert!(
+                    (content.h as i64 - expected_h).abs() <= 1,
+                    "photo content {:?} expected height {}",
+                    content,
+                    expected_h
+                );
+            }
+            _ => unreachable!(),
+        }
+        // The 16x16 data URI is scaled to the width attribute 48x48.
+        assert!(image_boxes.iter().any(|b| matches!(
+            &b.kind,
+            PaintKind::Image { image, content }
+                if (image.width, image.height) == (16, 16) && (content.w, content.h) == (48, 48)
+        )));
     }
 
     #[test]

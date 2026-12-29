@@ -2,6 +2,7 @@
 //! small HTTP/1.0 client. The stack is polled from the kernel main loop and
 //! talks to hardware through the portable [`NetDevice`] trait.
 
+pub mod assets;
 pub mod crypto;
 pub mod http;
 pub mod ntp;
@@ -14,6 +15,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use crate::util::TextBuf;
 
+use assets::{asset_label, AssetLoader};
 use http::{
     find_header_end, parse_ipv4, parse_page, parse_response_head, parse_url, resolve_location,
     HttpSession, HttpState, ParsedUrl, MAX_BODY_BYTES, MAX_REDIRECT_COUNT,
@@ -366,6 +368,10 @@ pub struct NetStack {
     /// learn neighbor entries from IPv4 traffic.
     recent_src_mac: Option<MacAddr>,
     pub http: HttpSession,
+    /// Page session saved while `http` carries an image asset request.
+    saved_http: Option<HttpSession>,
+    /// Pending image queue and decoded-image cache for the browser.
+    assets: AssetLoader,
     /// TLS client session for the current HTTPS request.
     tls: TlsClient,
     tls_request_sent: bool,
@@ -419,6 +425,8 @@ impl NetStack {
             tcp: TcpConn::new(),
             recent_src_mac: None,
             http: HttpSession::new(),
+            saved_http: None,
+            assets: AssetLoader::new(),
             tls: TlsClient::new(),
             tls_request_sent: false,
             entropy_pool,
@@ -559,9 +567,45 @@ impl NetStack {
         out
     }
 
+    /// The page session shown to the UI. While an image asset is being fetched
+    /// into [`Self::http`], this returns the saved page session instead.
+    pub fn display_http(&self) -> &HttpSession {
+        self.saved_http.as_ref().unwrap_or(&self.http)
+    }
+
+    /// Decoded images available to the layout engine (canonical URL -> image).
+    pub fn images(&self) -> &crate::image::ImageMap {
+        self.assets.cache()
+    }
+
+    /// Bumped whenever the decoded-image cache changes.
+    pub fn image_revision(&self) -> u64 {
+        self.assets.revision()
+    }
+
+    /// Number of images still queued or in flight for the current page.
+    pub fn images_pending(&self) -> usize {
+        self.assets.pending()
+    }
+
+    /// Test helper: insert a decoded image into the cache as if it had been
+    /// fetched from the network.
+    #[cfg(test)]
+    pub(crate) fn test_store_image(&mut self, key: &str, image: crate::image::Image) {
+        self.assets.store(key.to_string(), image);
+    }
+
+    fn cancel_asset_fetch(&mut self) {
+        self.assets.abort();
+        if let Some(saved) = self.saved_http.take() {
+            self.http = saved;
+        }
+    }
+
     /// Inform the stack that a supported NIC with this MAC is present. DHCP
     /// discovery starts on the next `poll`.
     pub fn attach(&mut self, mac: MacAddr, ticks: u64) {
+        self.cancel_asset_fetch();
         self.mac = mac;
         self.present = true;
         self.phase = NetPhase::Dhcp;
@@ -615,6 +659,10 @@ impl NetStack {
     /// Advance the stack: receive frames, run DHCP timers, and drive the
     /// current HTTP request. Call regularly from the kernel main loop.
     pub fn poll(&mut self, ticks: u64, dev: &mut dyn NetDevice) {
+        // Start the next queued image only when the page session was already
+        // `Done` before this poll. This keeps `nettest` and the UI observing
+        // the page's `Done` state for at least one poll before assets begin.
+        self.pump_assets(ticks);
         let mut buf = [0u8; 2048];
         for _ in 0..MAX_RX_FRAMES_PER_POLL {
             match dev.receive(&mut buf) {
@@ -1664,9 +1712,18 @@ impl NetStack {
     // ---------------------------------------------------------------------
 
     /// Start loading a URL in the built-in browser. Returns immediately; the
-    /// request progresses while `poll` is called.
+    /// request progresses while `poll` is called. Any pending image assets for
+    /// the previous page are aborted.
     pub fn request(&mut self, input: &str, ticks: u64) {
+        self.cancel_asset_fetch();
         self.http.generation = self.http.generation.wrapping_add(1);
+        let _ = self.configure_http_request(input, ticks, false);
+    }
+
+    /// Reset the shared TCP/TLS/DNS state and parse `input` into `self.http`.
+    /// The caller must have prepared `self.http` (fresh session or reset) and
+    /// set its generation.
+    fn configure_http_request(&mut self, input: &str, ticks: u64, asset: bool) -> bool {
         self.http.reset_transfer();
         self.http.redirects = 0;
         self.http.started_tick = ticks;
@@ -1687,7 +1744,7 @@ impl NetStack {
                 NetPhase::Failed => "Le réseau n’a pas pu être configuré".to_string(),
                 _ => "Aucune carte réseau disponible".to_string(),
             });
-            return;
+            return false;
         }
         match parse_url(input) {
             Ok(parsed) => {
@@ -1702,12 +1759,187 @@ impl NetStack {
                 } else {
                     HttpState::Resolving
                 };
-                self.push_log(false, format!("GET {}", self.http.url));
+                if asset {
+                    self.push_log(false, format!("Image GET {}", self.http.url));
+                } else {
+                    self.push_log(false, format!("GET {}", self.http.url));
+                }
+                true
             }
             Err(err) => {
                 self.http.state = HttpState::Failed;
                 self.http.error = Some(err.message().to_string());
+                false
             }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Image assets
+    // ---------------------------------------------------------------------
+
+    /// Start queued images while the page session is idle and `Done`. `data:`
+    /// URIs are decoded locally in a loop; the first network asset is loaded
+    /// into `http` while the page session is parked in `saved_http`.
+    fn pump_assets(&mut self, ticks: u64) {
+        if self.saved_http.is_some() || self.http.state != HttpState::Done {
+            return;
+        }
+        if self.http.page.as_ref().and_then(|p| p.html.as_ref()).is_none() {
+            self.assets.abort();
+            return;
+        }
+        loop {
+            let Some(key) = self.assets.pop_next() else {
+                return;
+            };
+            if self.assets.contains(&key) {
+                continue;
+            }
+            if crate::image::starts_with_data_scheme(&key) {
+                self.load_data_uri_asset(&key);
+                continue;
+            }
+            if self.phase != NetPhase::Online {
+                // The page could only be displayed from cache while offline;
+                // skip network assets rather than failing each one in turn.
+                self.assets.abort();
+                return;
+            }
+            let saved = core::mem::replace(&mut self.http, HttpSession::new());
+            self.http.generation = self.assets.next_generation(saved.generation);
+            self.saved_http = Some(saved);
+            self.assets.in_flight = Some(key.clone());
+            if self.configure_http_request(&key, ticks, true) {
+                return;
+            }
+            let reason = self
+                .http
+                .error
+                .clone()
+                .unwrap_or_else(|| "requête impossible".to_string());
+            self.finish_asset_failure(&key, &reason);
+            if self.saved_http.is_some() || self.http.state != HttpState::Done {
+                return;
+            }
+        }
+    }
+
+    fn load_data_uri_asset(&mut self, key: &str) {
+        let decoded = crate::image::decode_data_uri(key).and_then(|(bytes, _mime)| {
+            let label = asset_label(key);
+            match crate::image::decode_with_format(&bytes) {
+                Ok((image, fmt)) => Ok((image, fmt, bytes.len(), label)),
+                Err(err) => Err(err),
+            }
+        });
+        match decoded {
+            Ok((image, fmt, bytes, label)) => {
+                let (w, h) = (image.width, image.height);
+                self.push_log(
+                    false,
+                    format!(
+                        "Image {}×{} {} ({} octets) — {}",
+                        w, h, fmt.name(), bytes, label
+                    ),
+                );
+                self.assets.store(key.to_string(), image);
+            }
+            Err(err) => {
+                self.push_log(
+                    true,
+                    format!("Image data ignorée : {} — {}", err.message(), asset_label(key)),
+                );
+            }
+        }
+    }
+
+    /// Log an asset setup failure and restore the parked page session.
+    fn finish_asset_failure(&mut self, key: &str, reason: &str) {
+        self.push_log(
+            true,
+            format!("Image échouée : {} — {}", reason, asset_label(key)),
+        );
+        self.assets.in_flight = None;
+        self.tcp.active = false;
+        self.tcp.state = TcpState::Closed;
+        if self.dns_owner == DnsOwner::Http {
+            self.dns_active = false;
+            self.dns_packet_sent = false;
+            self.dns_answer = None;
+        }
+        if let Some(saved) = self.saved_http.take() {
+            self.http = saved;
+        }
+    }
+
+    /// Finish an image transfer running in `http`: decode and cache the image
+    /// (or log the failure), then restore the page session.
+    fn finish_asset_transfer(&mut self, _ticks: u64, truncated: bool) {
+        let mut body = if self.http.chunked {
+            http::decode_chunked(&self.http.raw).unwrap_or_else(|| self.http.raw.clone())
+        } else {
+            self.http.raw.clone()
+        };
+        let mut trunc = truncated || self.http.truncated_body;
+        if let Some(cl) = self.http.content_length {
+            if body.len() > cl {
+                body.truncate(cl);
+            }
+        }
+        if body.len() > MAX_BODY_BYTES {
+            body.truncate(MAX_BODY_BYTES);
+            trunc = true;
+        }
+        let status = self.http.status_code.unwrap_or(0);
+        let key = self
+            .assets
+            .in_flight
+            .clone()
+            .unwrap_or_else(|| self.http.url.clone());
+        let label = asset_label(&key);
+        if (200..300).contains(&status) && !body.is_empty() && !trunc {
+            match crate::image::decode_with_format(&body) {
+                Ok((image, fmt)) => {
+                    let (w, h) = (image.width, image.height);
+                    self.push_log(
+                        false,
+                        format!(
+                            "Image {}×{} {} ({} octets) — {}",
+                            w, h, fmt.name(), body.len(), label
+                        ),
+                    );
+                    self.assets.in_flight = None;
+                    self.assets.store(key, image);
+                }
+                Err(err) => {
+                    self.push_log(
+                        true,
+                        format!("Image ignorée : {} — {}", err.message(), label),
+                    );
+                    self.assets.in_flight = None;
+                }
+            }
+        } else {
+            let why = if status != 0 && !(200..300).contains(&status) {
+                format!("HTTP {}", status)
+            } else if trunc {
+                "réponse tronquée".to_string()
+            } else {
+                "réponse vide".to_string()
+            };
+            self.push_log(true, format!("Image ignorée : {} — {}", why, label));
+            self.assets.in_flight = None;
+        }
+        if let Some(saved) = self.saved_http.take() {
+            self.http = saved;
+        }
+        self.tcp.active = false;
+        self.tcp.state = TcpState::Closed;
+        if self.dns_owner == DnsOwner::Http {
+            self.dns_active = false;
+            self.dns_packet_sent = false;
+            self.dns_answer = None;
         }
     }
 
@@ -2090,6 +2322,13 @@ impl NetStack {
         if self.http.state == HttpState::Done || self.http.state == HttpState::Failed {
             return;
         }
+        if self.saved_http.is_some() {
+            // Image asset transfer: decode/cache and restore the page session.
+            self.http.state = HttpState::Done;
+            self.http.last_activity_tick = ticks;
+            self.finish_asset_transfer(ticks, truncated);
+            return;
+        }
         let mut body = if self.http.chunked {
             http::decode_chunked(&self.http.raw).unwrap_or_else(|| self.http.raw.clone())
         } else {
@@ -2113,6 +2352,13 @@ impl NetStack {
         self.http.truncated_body = trunc;
         self.http.state = HttpState::Done;
         self.http.last_activity_tick = ticks;
+        // Queue `<img src>` assets discovered on the new HTML page. They start
+        // on the next poll, once the UI has seen the page in `Done` state.
+        let html = self.http.page.as_ref().and_then(|p| p.html.clone());
+        match html {
+            Some(html) => self.assets.plan_page(&html, &self.http.url),
+            None => self.assets.abort(),
+        }
         let scheme = if self.http.tls { "HTTPS" } else { "HTTP" };
         self.push_log(
             false,
@@ -2140,6 +2386,16 @@ impl NetStack {
             self.dns_active = false;
             self.dns_packet_sent = false;
             self.dns_answer = None;
+        }
+        if self.saved_http.is_some() {
+            // Image asset failure: log it and restore the parked page session.
+            let key = self
+                .assets
+                .in_flight
+                .clone()
+                .unwrap_or_else(|| self.http.url.clone());
+            self.finish_asset_failure(&key, msg);
+            return;
         }
         let scheme = if self.http.tls { "HTTPS" } else { "HTTP" };
         self.push_log(true, format!("{} erreur : {}", scheme, msg));
@@ -2843,5 +3099,235 @@ mod tests {
             }
         }
         assert!(saw_ntp_query, "NTP restarts its DNS query");
+    }
+
+    fn online_stack_for_http() -> (NetStack, MockDev, MacAddr, MacAddr, Ipv4Addr, Ipv4Addr) {
+        let client = MacAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let server = MacAddr([0x52, 0x54, 0x00, 0x12, 0x35, 0x56]);
+        let client_ip = Ipv4Addr::new(10, 0, 2, 15);
+        let server_ip = Ipv4Addr::new(10, 0, 2, 2);
+        let mut stack = NetStack::new();
+        let mut dev = MockDev::new();
+        stack.attach(client, 0);
+        stack.disable_auto_ntp();
+        stack.phase = NetPhase::Online;
+        stack.ip = client_ip;
+        stack.netmask = Ipv4Addr::new(255, 255, 255, 0);
+        stack.gateway = server_ip;
+        stack.dns = Ipv4Addr::new(10, 0, 2, 3);
+        dev.push_rx(arp_reply_frame(server, server_ip, client, client_ip));
+        stack.poll(1, &mut dev);
+        (stack, dev, client, server, client_ip, server_ip)
+    }
+
+    /// Answer the client's latest SYN, wait for its GET, deliver `response`,
+    /// then poll once so the response is processed.
+    #[allow(clippy::too_many_arguments)]
+    fn serve_http_exchange(
+        stack: &mut NetStack,
+        dev: &mut MockDev,
+        client: MacAddr,
+        server: MacAddr,
+        client_ip: Ipv4Addr,
+        server_ip: Ipv4Addr,
+        server_isn: u32,
+        response: &[u8],
+        tick: u64,
+    ) {
+        let syn = dev.tx.last().expect("SYN frame").clone();
+        let client_port = be16(&syn, 34);
+        let client_isn = be32(&syn, 38);
+        dev.push_rx(tcp_frame(
+            server,
+            client,
+            server_ip,
+            client_ip,
+            80,
+            client_port,
+            server_isn,
+            client_isn.wrapping_add(1),
+            0x12,
+            &[],
+        ));
+        stack.poll(tick, dev);
+        let get = tcp_payload(dev.tx.last().expect("GET frame"));
+        let rcv_nxt = server_isn.wrapping_add(1).wrapping_add(get.len() as u32);
+        dev.push_rx(tcp_frame(
+            server,
+            client,
+            server_ip,
+            client_ip,
+            80,
+            client_port,
+            server_isn.wrapping_add(1),
+            rcv_nxt,
+            0x18,
+            response,
+        ));
+        stack.poll(tick + 1, dev);
+    }
+
+    const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAATElEQVR4nO2SMQoAIAwDT+iQsU+yL/dr4iB01E4ODoFycBlCG9AdDUekxCkzXANESsA5M7wur9tSwbWcC6Ii74KoyovZH5E/oh74xAntbj1WLgoAwAAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn page_assets_fetch_decode_and_fallback_through_mock_network() {
+        let (mut stack, mut dev, client, server, client_ip, server_ip) = online_stack_for_http();
+        let png = include_bytes!("../image/testdata/rgba.png");
+        let data_uri = format!("data:image/png;base64,{}", TINY_PNG_B64);
+        let html = format!(
+            "<html><body><img src=\"a.png\"><img src=\"{}\"><img src=\"missing.png\"></body></html>",
+            data_uri
+        );
+        let page_response = format!(
+            "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+            html.len(),
+            html
+        );
+
+        stack.request("http://10.0.2.2/index.html", 10);
+        stack.poll(10, &mut dev);
+        assert_eq!(stack.http.state, HttpState::Connecting);
+        let page_port = be16(dev.tx.last().unwrap(), 34);
+        serve_http_exchange(
+            &mut stack,
+            &mut dev,
+            client,
+            server,
+            client_ip,
+            server_ip,
+            5000,
+            page_response.as_bytes(),
+            11,
+        );
+        // The page is finished and displayed before any asset starts.
+        assert_eq!(stack.http.state, HttpState::Done);
+        assert!(stack.saved_http.is_none());
+        assert_eq!(stack.display_http().url, "http://10.0.2.2/index.html");
+        assert_eq!(stack.images_pending(), 3);
+        assert!(stack.images().is_empty());
+        assert_eq!(stack.image_revision(), 0);
+
+        // Next poll: start the first network image; the UI still sees the page.
+        stack.poll(13, &mut dev);
+        assert!(stack.saved_http.is_some());
+        assert_eq!(stack.http.url, "http://10.0.2.2/a.png");
+        assert_eq!(stack.http.state, HttpState::Connecting);
+        assert_eq!(stack.display_http().url, "http://10.0.2.2/index.html");
+        assert_eq!(stack.display_http().state, HttpState::Done);
+        assert!(stack.display_http().page.is_some());
+        assert_eq!(stack.images_pending(), 3);
+        let asset_port = be16(dev.tx.last().unwrap(), 34);
+        assert_ne!(page_port, asset_port, "asset uses a different ephemeral port");
+
+        let png_response = {
+            let mut r = Vec::new();
+            r.extend_from_slice(
+                format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                    png.len()
+                )
+                .as_bytes(),
+            );
+            r.extend_from_slice(png);
+            r
+        };
+        serve_http_exchange(
+            &mut stack,
+            &mut dev,
+            client,
+            server,
+            client_ip,
+            server_ip,
+            6000,
+            &png_response,
+            14,
+        );
+        // Decoded, cached under the canonical key and page session restored.
+        assert!(stack.saved_http.is_none());
+        assert_eq!(stack.http.url, "http://10.0.2.2/index.html");
+        assert_eq!(stack.http.state, HttpState::Done);
+        assert_eq!(stack.images().len(), 1);
+        let img = stack.images().get("http://10.0.2.2/a.png").expect("a.png cached");
+        assert_eq!((img.width, img.height), (16, 16));
+        assert_eq!(stack.image_revision(), 1);
+        assert_eq!(stack.images_pending(), 2);
+
+        // Next poll: the data URI decodes locally, then the missing image starts.
+        stack.poll(16, &mut dev);
+        assert_eq!(stack.http.url, "http://10.0.2.2/missing.png");
+        assert_eq!(stack.display_http().url, "http://10.0.2.2/index.html");
+        assert_eq!(stack.display_http().state, HttpState::Done);
+        assert_eq!(stack.images().len(), 2);
+        assert!(stack.images().contains_key(&data_uri));
+        assert_eq!(stack.image_revision(), 2);
+        assert_eq!(stack.images_pending(), 1);
+
+        let not_found = b"HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nnope";
+        serve_http_exchange(
+            &mut stack,
+            &mut dev,
+            client,
+            server,
+            client_ip,
+            server_ip,
+            7000,
+            not_found,
+            17,
+        );
+        // A failed asset never replaces the page: the session is restored and
+        // the placeholder remains for the layout engine.
+        assert!(stack.saved_http.is_none());
+        assert_eq!(stack.http.url, "http://10.0.2.2/index.html");
+        assert_eq!(stack.http.state, HttpState::Done);
+        assert_eq!(stack.display_http().url, "http://10.0.2.2/index.html");
+        assert_eq!(stack.images().len(), 2);
+        assert!(!stack.images().contains_key("http://10.0.2.2/missing.png"));
+        assert_eq!(stack.image_revision(), 2);
+        assert_eq!(stack.images_pending(), 0);
+        let logs = stack.drain_logs();
+        assert!(
+            logs.iter().any(|l| l.error && l.text.contains("HTTP 404") && l.text.contains("missing.png")),
+            "logs={:?}",
+            logs.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        );
+        assert!(logs.iter().any(|l| !l.error && l.text.contains("Image 16×16 PNG")));
+    }
+
+    #[test]
+    fn new_request_aborts_asset_fetch_and_keeps_page_cache() {
+        let (mut stack, mut dev, client, server, client_ip, server_ip) = online_stack_for_http();
+        let html = "<html><body><img src=\"slow.png\"></body></html>";
+        let page_response = format!(
+            "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        stack.request("http://10.0.2.2/first.html", 10);
+        stack.poll(10, &mut dev);
+        serve_http_exchange(
+            &mut stack,
+            &mut dev,
+            client,
+            server,
+            client_ip,
+            server_ip,
+            5000,
+            page_response.as_bytes(),
+            11,
+        );
+        stack.poll(13, &mut dev);
+        assert_eq!(stack.http.url, "http://10.0.2.2/slow.png");
+        assert_eq!(stack.images_pending(), 1);
+
+        // Navigating away cancels the in-flight image and queues nothing more.
+        stack.request("http://10.0.2.2/next.html", 20);
+        assert!(stack.saved_http.is_none());
+        assert_eq!(stack.images_pending(), 0);
+        assert_eq!(stack.http.url, "http://10.0.2.2/next.html");
+        assert_eq!(stack.http.state, HttpState::Connecting);
+        assert_eq!(stack.display_http().url, "http://10.0.2.2/next.html");
+        stack.poll(20, &mut dev);
+        let syn = dev.tx.last().expect("SYN for the new page");
+        assert_eq!(syn[14 + 20 + 13] & 0x02, 0x02, "SYN flag");
     }
 }

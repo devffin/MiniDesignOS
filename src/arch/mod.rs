@@ -1,7 +1,9 @@
 pub mod cpu;
+pub mod e1000;
 pub mod idt;
 pub mod keyboard;
 pub mod mouse;
+pub mod pci;
 pub mod pic;
 pub mod port;
 pub mod power;

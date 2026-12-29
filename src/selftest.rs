@@ -9,6 +9,8 @@ use minidesignos::gfx::font::FontId;
 use minidesignos::gfx::theme::{Theme, ThemeMode};
 use minidesignos::input::{DecoderState, KeyEvent, KeyCode, Layout, MouseDecoder};
 use minidesignos::logging::{format_timestamp, parse_log_level, vector_name, Level};
+use minidesignos::net::http::{parse_html_document, parse_url};
+use minidesignos::net::{checksum, NetStack};
 use minidesignos::util::TextBuf;
 use minidesignos::wm::{Desktop, SystemInfo};
 use alloc::vec;
@@ -49,12 +51,29 @@ pub fn run() -> usize {
     assert!(pkt.buttons.left);
     checks += 1;
 
+    // 3b. Portable network stack: checksums, URL parsing, HTML reader.
+    assert_eq!(
+        checksum(&[
+            0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00,
+            0xc0, 0xa8, 0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7
+        ]),
+        0xb861
+    );
+    let parsed = parse_url("http://example.com/page?x=1").expect("url");
+    assert_eq!((parsed.host.as_str(), parsed.port, parsed.path.as_str()), ("example.com", 80, "/page?x=1"));
+    assert!(parse_url("https://example.com").is_err());
+    let page = parse_html_document("<html><head><title>Test</title></head><body><h1>Titre</h1><p>Bonjour</p></body></html>");
+    assert_eq!(page.title, "Test");
+    assert!(page.blocks.len() >= 2);
+    checks += 1;
+
     // 4. App view generation for every built-in application.
     let info = SystemInfo::default();
     let theme = Theme::default();
+    let net = NetStack::new();
     for kind in AppKind::ALL.iter().copied() {
         let state = AppState::new(kind);
-        let widgets = state.view(Rect::new(0, 0, 600, 420), &theme, &info, Layout::Azerty, 0);
+        let widgets = state.view(Rect::new(0, 0, 600, 420), &theme, &info, Layout::Azerty, 0, &net);
         assert!(!widgets.is_empty());
     }
     checks += 1;
@@ -66,7 +85,7 @@ pub fn run() -> usize {
     assert_eq!(desktop.windows.len(), 1);
     let ev = KeyEvent { key: KeyCode::M, alt: true, ctrl: false, shift: false, altgr: false, pressed: true };
     assert!(desktop.handle_key(ev, &info, 0).is_none());
-    assert_eq!(desktop.theme.mode, ThemeMode::Light);
+    assert_eq!(desktop.theme.mode, ThemeMode::Dark);
     checks += 1;
 
     // 5b. Power options submenu: Alt+Suppr opens it, menuing selects Restart.

@@ -1,20 +1,21 @@
 # MiniDesignOS
 
-> Current version: **0.3.0.1** (pre-1.0, unstable base)
+> Current version: **0.4.0.0** (pre-1.0, unstable base)
 
 MiniDesignOS is a tiny, design-first **x86_64 operating system** with a homemade Rust kernel.  
 Temporary project name: **MiniDesignOS**.
 
-The current base focuses on a premium minimal boot experience and a small desktop driven by keyboard and mouse:
+The current base pairs an editorial, utilitarian interface with a small desktop driven by keyboard and mouse, and a real HTTP internet stack written from scratch:
 
 - Homemade `no_std` Rust kernel (Limine boot protocol, BIOS/UEFI bootable ISO)
-- Premium boot screen (flat gradient, geometric emblem, Inter wordmark, progress bar, smooth fade-in)
+- **Atelier** design identity: warm paper (light) and warm ink (dark) themes, hairline rules, flat surfaces, vermilion accent by default, no wallpaper and no glow
+- Editorial boot, power and sleep screens (left-anchored masthead, numbered steps, hairline progress rule, smooth fade into the desktop)
 - PS/2 mouse support: on-screen pointer, clickable launcher and controls, draggable windows
-- Simple window manager (no wallpaper) with truly rounded window corners and clickable traffic lights (close, minimize, maximize/restore)
-- Menu bar + keyboard shortcuts
+- Simple window manager with rounded corners, monochrome window controls (`×` close, `−` minimize, `+` maximize/restore) and left-aligned titles
+- Menu bar with wordmark, **Applications** launcher, uptime, keyboard layout, live network status and theme name
 - **Power options** in the system menu: **Éteindre**, **Redémarrer**, **Mettre en veille** and **Annuler**, with dedicated shutdown, restart and sleep screens
-- Switchable look: **dark/light** theme + accent color
-- Built-in apps (French UI): **À propos**, **Terminal**, **Calculateur**, **Paramètres**
+- **Internet**: Intel e1000 NIC driver, portable IPv4 stack (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP) and an HTTP/1.0 client with redirects, chunked decoding and an HTML reading view
+- Built-in apps (French UI): **À propos**, **Terminal**, **Calculateur**, **Paramètres**, **Navigateur**
 - AZERTY (default) and QWERTY layouts, including AltGr symbols and numeric keypad input
 - Structured COM1 serial logs with timestamps, severity levels, module tags and detailed exception/panic diagnostics (see [Serial logs](#serial-logs))
 - CI that builds/tests and publishes the bootable ISOs as artifacts
@@ -24,10 +25,51 @@ The current base focuses on a premium minimal boot experience and a small deskto
 
 ## Screens / UX (textual)
 
-- **Boot**: minimal premium screen, then fade into desktop.
-- **Desktop**: flat canvas (no wallpaper), top menu bar, smoothly rounded windows, traffic-light buttons.
-- **Power**: the system menu's **Option d'alimentation** opens a submenu; choosing **Éteindre** or **Redémarrer** shows an animated full-screen transition with progress and step text before the firmware powers off or resets the machine. **Mettre en veille** dims the screen until a key press or mouse click wakes it.
+- **Boot**: flat paper or warm ink surface with a masthead (emblem, wordmark, architecture note) and hairline rule at the top; a numbered step, French status line, percentage and hairline progress rule anchored at the bottom; the desktop fades in underneath once boot completes.
+- **Desktop**: flat canvas (no wallpaper). The top menu bar shows the emblem and wordmark, the **Applications** menu, then on the right the uptime, layout (`AZERTY`/`QWERTY`), a network dot with label (`En ligne`, `Connexion…`, `Hors ligne`, `Sans carte`) and the theme name (`Clair`/`Sombre`).
+- **Windows**: rounded radius 5, hairline border, flat surface, restrained offset shadow. The focused window gets an accent top rule and an accent marker before its left-aligned title. Controls are monochrome glyphs: `×` closes, `−` minimizes, `+` maximizes/restores.
+- **Launcher / Applications**: an editorial panel with an `Applications` header and `Échap pour fermer` hint; rows show the app name and shortcut. The last row, **Option d'alimentation**, expands a submenu to the right with numbered actions: `1 Éteindre`, `2 Redémarrer`, `3 Mettre en veille`, plus `Annuler`.
+- **Power**: **Éteindre** or **Redémarrer** shows a full-screen Atelier layout (same masthead, statement and step text, hairline progress rule) before the firmware powers off or resets the machine. **Mettre en veille** shows a quiet warm-black screen with a slow breathing accent dot; any key press or mouse click wakes the desktop.
+- **Navigateur**: URL field + **Aller**, status line, `↑ Haut` / `↓ Bas` scroll buttons, a quick link to `http://example.com/`, and a reading view that renders headings, paragraphs, bullet lists, quotes and code blocks as wrapped text.
 - **Input**: keyboard and PS/2 mouse (the cursor is drawn by the kernel compositor).
+
+## Internet and network stack
+
+The network stack is split between a portable, host-testable core in `src/net/` and the hardware driver in `src/arch/e1000.rs`:
+
+- **NIC**: PCI configuration-space scan (`0xCF8`/`0xCFC`) for Intel e1000 devices (`8086:100e`, `8086:100f`, `8086:10d3`, `8086:10ea`). The driver maps the 128 KiB MMIO BAR into its own uncached PML4 slot (`0xffff9000_0000_0000`), resets the controller, masks interrupts and uses 32-entry legacy RX/TX descriptor rings in heap memory. Frames are polled from the main loop.
+- **Link layers**: Ethernet II framing, ARP cache with request/reply and learning from incoming IPv4 frames, IPv4 with checksum validation (fragmented packets are dropped).
+- **Transport / control**: ICMP echo request/reply, UDP, a DHCP client (Discover/Offer/Request/Ack with retries), an A-record DNS resolver (UDP port 53, compression pointer skipping, retries) and a minimal TCP client (three-way handshake, retransmission of SYN and data, in-order receive, FIN handling).
+- **HTTP**: HTTP/1.0 requests with `Host`, `User-Agent: MiniDesignOS/<version>`, `Accept` and `Connection: close`; responses are limited to 128 KiB, URLs to 220 characters, and up to 3 redirects are followed. `Content-Length`, `Transfer-Encoding: chunked` and close-delimited bodies are supported.
+- **Reader**: HTML is converted into readable blocks (title, headings, paragraphs, bullet lists, quotes, preformatted code); `<script>`, `<style>` and tags are stripped, common HTML entities are decoded, and whitespace is normalized. Plain text and other non-HTML bodies are shown as paragraphs.
+
+Limitations (by design, for now): **HTTP only** — `https://` URLs are rejected with a French explanation because there is no TLS stack; no JavaScript, CSS layout, images, cookies or forms. The stack assumes a single NIC and one HTTP request at a time.
+
+The kernel brings the NIC up during boot and starts DHCP immediately. The main loop pumps `NetStack::poll`, drains network logs and marks the desktop dirty when state changes, so DHCP usually finishes while the boot screen is still fading. When no e1000 is found, boot continues normally and logs `MINIDESIGNOS_NET_UNAVAILABLE`.
+
+### Running with network in QEMU
+
+`make qemu` already passes `-nic user,model=e1000`, which gives the guest:
+
+- DHCP address `10.0.2.15`, gateway `10.0.2.2`, DNS `10.0.2.3`
+- NAT access to the host network (external sites work if the host has internet access)
+- Host loopback access at `10.0.2.2` (for example a local test server)
+
+```bash
+# optional: serve the bundled test page to the guest
+python3 -m http.server 8000 --bind 127.0.0.1 --directory examples/nettest
+
+# in the guest Terminal:
+web http://10.0.2.2:8000/
+# or open Navigateur (Alt+F5) and type the URL
+```
+
+For a deterministic, unattended check, append `nettest=<url>` to the kernel cmdline in self-test mode. Once DHCP is online the kernel performs one GET, logs `MINIDESIGNOS_HTTP_OK` (or `MINIDESIGNOS_HTTP_FAILED` / `MINIDESIGNOS_HTTP_TIMEOUT`) and exits. Example with a local server:
+
+```bash
+EXTRA_CMDLINE="selftest nettest=http://10.0.2.2:8000/" \
+  bash ./tools/make-iso.sh iso MiniDesignOS-nettest.iso
+```
 
 ## Mouse
 
@@ -35,8 +77,9 @@ The current base focuses on a premium minimal boot experience and a small deskto
 - Click **Applications** in the menu bar to open the system launcher; hover highlights rows and click opens the app.
 - Click **Option d'alimentation** in the launcher to expand its submenu to the right: **Éteindre** (shutdown screen), **Redémarrer** (restart screen), **Mettre en veille** (sleep screen) or **Annuler**.
 - Click a window to focus and raise it. Drag its titlebar to move it.
-- Use the titlebar lights: **red** closes, **yellow** minimizes, **green** maximizes/restores.
+- Use the titlebar controls: `×` closes, `−` minimizes, `+` maximizes/restores.
 - Click buttons and fields inside apps; button clicks behave exactly like `Enter` on the focused control.
+- In **Navigateur**, click the URL field to type an address; use **Aller**, Enter or the quick link to load a page, and `↑ Haut` / `↓ Bas` to scroll the reading view.
 - Keyboard shortcuts remain fully available alongside the mouse.
 
 ## Keyboard shortcuts
@@ -47,17 +90,18 @@ The current base focuses on a premium minimal boot experience and a small deskto
 | `Alt + F2` | Open **Terminal** |
 | `Alt + F3` | Open **Calculateur** |
 | `Alt + F4` | Open **Paramètres** |
+| `Alt + F5` | Open **Navigateur** |
 | `Alt + Tab` | Cycle focused window |
 | `Alt + Q` | Close focused window |
 | `Alt + Space` | Open system menu |
-| `Alt + M` | Toggle dark/light theme |
+| `Alt + M` | Toggle light/dark theme |
 | `Alt + L` | Toggle AZERTY/QWERTY layout |
 | `Alt + Arrows` | Move focused window |
 | `Alt + Suppr` | Open power options (Éteindre / Redémarrer / Mettre en veille) |
 | `Tab` / `Enter` | Navigate / activate controls inside apps |
 | `Arrows` | Move inside app controls (e.g. calculator grid) |
 
-Terminal commands: `aide`, `infos`, `apps`, `ouvrir <app>`, `calc <expr>`, `theme sombre|clair`, `accent bleu|violet|émeraude|corail`, `clavier azerty|qwerty`, `tempo`, `clear`, `eteindre`, `redemarrer`, `veille`.
+Terminal commands: `aide`, `infos`, `reseau` (alias `ip`), `web [url]`, `apps`, `ouvrir <app>` (e.g. `ouvrir navigateur`), `calc <expr>`, `theme sombre|clair`, `accent vermillon|encre|prune|forêt` (legacy colour names are still accepted), `clavier azerty|qwerty`, `echo <texte>`, `tempo`, `effacer`, `quitter`, `eteindre`, `redemarrer`, `veille`.
 
 On AZERTY, digits are typed with `Shift` + the number row; `AltGr` gives symbols such as `@`, `#`, `[`, `]`, `{`, `}` and `€`. The numeric keypad always enters digits and operators.
 
@@ -69,13 +113,14 @@ On AZERTY, digits are typed with `Shift` + the number row; `AltGr` gives symbols
 │   ├── main.rs          # kernel entry (Limine requests, boot, main loop)
 │   ├── limine.rs        # Limine protocol responses
 │   ├── mm.rs            # small heap allocator
-│   ├── boot.rs          # premium boot screen
+│   ├── boot.rs          # editorial Atelier boot screen
 │   ├── logging.rs       # serial log formatting helpers (levels, timestamps)
 │   ├── power.rs         # shutdown / restart / sleep screens (library)
 │   ├── selftest.rs      # in-kernel sanity checks
-│   ├── arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/mouse/serial/power
-│   ├── gfx/             # framebuffer canvas, theme, widgets, baked font atlas
-│   ├── apps/            # built-in apps
+│   ├── arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/mouse/serial/power/PCI/e1000
+│   ├── net/             # portable network stack + HTTP client / HTML reader
+│   ├── gfx/             # framebuffer canvas, Atelier theme, widgets, baked font atlas
+│   ├── apps/            # built-in apps (about, terminal, calculator, settings, browser)
 │   ├── input.rs         # PS/2 keyboard + mouse decoders, AZERTY/QWERTY layouts
 │   └── wm.rs            # keyboard + mouse window manager/compositor
 ├── assets/fonts/        # Inter (OFL-1.1)
@@ -94,7 +139,7 @@ Prerequisites:
 - `qemu-system-x86_64` (optional, for local run)
 
 ```bash
-# host-side unit tests (portable core)
+# host-side unit tests (portable core, network stack, HTTP/HTML reader)
 make test
 
 # build kernel + bootable ISO
@@ -104,6 +149,7 @@ make iso
 make selftest-iso
 
 # run in QEMU (GTK window; override with QEMU_DISPLAY=none for headless)
+# includes -nic user,model=e1000
 make qemu
 ```
 
@@ -112,7 +158,8 @@ On Windows, `make test` and `make kernel` work natively, while `make iso`, `make
 
 ## Self-test mode
 
-`make selftest-iso` builds `MiniDesignOS-selftest.iso`, which appends `selftest` to the boot cmdline (the second entry in `limine.conf` does the same). It runs kernel sanity checks, renders the first frame, logs the markers below, and exits QEMU through `isa-debug-exit` (QEMU exit code `1` means success because the guest writes `0`).  
+`make selftest-iso` builds `MiniDesignOS-selftest.iso`, which appends `selftest` to the boot cmdline (the second entry in `limine.conf` also does the same). It runs kernel sanity checks (including network stack checksums, URL parsing and the HTML reader), renders the first frame, waits for the network to come online (or for no NIC / a 10 s grace period), logs the markers below, and exits QEMU through `isa-debug-exit` (QEMU exit code `1` means success because the guest writes `0`).
+
 Serial markers used by CI (each marker is the message of a structured log line, see [Serial logs](#serial-logs)):
 
 - `MINIDESIGNOS_BOOT`
@@ -121,10 +168,14 @@ Serial markers used by CI (each marker is the message of a structured log line, 
 - `MINIDESIGNOS_MOUSE_OK` (or `MINIDESIGNOS_MOUSE_UNAVAILABLE` when no PS/2 mouse answers)
 - `MINIDESIGNOS_SELFTEST_OK`
 - `MINIDESIGNOS_APPS_READY`
+- `MINIDESIGNOS_NIC_OK` (or `MINIDESIGNOS_NET_UNAVAILABLE` when no e1000 NIC is present)
 - `MINIDESIGNOS_UI_READY`
 - `MINIDESIGNOS_FRAME_OK`
+- `MINIDESIGNOS_NET_OK` (when a NIC is present; otherwise `MINIDESIGNOS_NET_UNAVAILABLE`)
 - `MINIDESIGNOS_READY`
 - `MINIDESIGNOS_SELFTEST_DONE`
+
+CI runs QEMU with `-nic user,model=e1000`, so `MINIDESIGNOS_NIC_OK` and `MINIDESIGNOS_NET_OK` are expected there. With `nettest=<url>` the run also logs `MINIDESIGNOS_HTTP_OK` or `MINIDESIGNOS_HTTP_FAILED`/`TIMEOUT`. If DHCP does not finish before the grace period, `MINIDESIGNOS_NET_TIMEOUT` is logged.
 
 ## Serial logs
 
@@ -139,10 +190,10 @@ COM1 (`0x3F8`, 115200 baud, 8N1) receives a structured log by polling the UART w
 
 - **Timestamp**: seconds.milliseconds from the 100 Hz PIT counter (`0.000` for the first lines before the timer starts).
 - **Level**: `DEBUG`, `INFO`, `WARN` or `ERROR`. The default threshold is `INFO`; append `loglevel=debug|info|warn|error` to the kernel cmdline. `loglevel=debug` also logs input events (decoded keys and mouse button edges).
-- **Module**: `boot`, `mm`, `cpu`, `gfx`, `input`, `wm`, `power`, `test`, `panic`.
+- **Module**: `boot`, `mm`, `cpu`, `gfx`, `input`, `wm`, `power`, `net`, `test`, `panic`.
 - Control characters are sanitized, `\n` becomes CRLF, and output is skipped when no UART answers at `0x3F8` so a missing serial port never stalls boot. The transmitter is drained before QEMU exit, power-off and reset.
 
-Every `MINIDESIGNOS_*` marker stays at the end of its line, so existing CI checks and scripts keep working. The boot sequence also records firmware, CPU brand, framebuffer geometry, memory/heap size, cmdline, theme/layout, self-test count and boot duration. Power events log transition start/finish and sleep/wake source (keyboard or mouse with cursor position).
+Every `MINIDESIGNOS_*` marker stays at the end of its line, so existing CI checks and scripts keep working. The boot sequence also records firmware, CPU brand, framebuffer geometry, memory/heap size, cmdline, theme/layout, self-test count and boot duration. Power events log transition start/finish and sleep/wake source (keyboard or mouse with cursor position). Network logs cover NIC detection, MMIO mapping, DHCP steps and lease values, online address summary, DNS answers, HTTP requests/redirects/results and errors.
 
 Fatal errors include full diagnostics:
 
@@ -151,7 +202,7 @@ Fatal errors include full diagnostics:
 
 ## GitHub Actions / releases
 
-- **CI (`.github/workflows/ci.yml`)**: runs unit tests, builds both ISOs, runs the headless QEMU self-test, and uploads `MiniDesignOS.iso` + `MiniDesignOS-selftest.iso` as workflow artifacts.
+- **CI (`.github/workflows/ci.yml`)**: runs unit tests, builds both ISOs, runs the headless QEMU self-test with an e1000 NIC, checks the serial markers, and uploads `MiniDesignOS.iso` + `MiniDesignOS-selftest.iso` as workflow artifacts.
 - **Release (`.github/workflows/release.yml`)**: runs on version tags (`v*`) and attaches the ISOs and self-test log to the GitHub Release.
 
 This means every PR gets downloadable ISO artifacts, and every tagged version publishes ISOs.
@@ -167,21 +218,25 @@ Versioning starts at **0.x.x.x** (no 1.0.0 until a stable release). PR flow: `ag
 
 ## Design notes
 
+- **Atelier** is the visual identity: warm paper (`#e9e1d3` canvas, `#fcf9f3` surfaces, `#1f1b16` ink text) for light mode and warm ink (`#161411` canvas, `#23201b` surfaces, `#f2ebdf` text) for dark mode, with hairline rules and flat surfaces instead of glossy gradients, glow or macOS-style chrome. Default theme is **Clair** with the **Vermillon** accent (`#bc4529`); **Encre**, **Prune** and **Forêt** are the other accents.
 - No wallpaper by design (small, focused, deterministic).
 - The UI is rendered by a small software compositor into a back buffer, then flushed to the Limine framebuffer.
-- Window corners, launcher and controls use signed-distance rounded shapes, so outlines stay smooth at any radius.
+- Window corners, launcher and controls use signed-distance rounded shapes, so outlines stay smooth at any radius. Window controls are plain monochrome glyphs (`×`, `−`, `+`) in square hit targets; the launcher and power menu use editorial rules, accent rows and numbered actions instead of coloured dots.
 - Mouse input is handled through the 8042 auxiliary port (IRQ12), with ACK bytes consumed while interrupts are still disabled during boot.
-- Rendering is paced at about 25 fps during boot and capped around 30 fps on the desktop; when idle, frames are only repainted on input or when the uptime second changes.
+- Rendering is paced at about 25 fps during boot and capped around 30 fps on the desktop; when idle, frames are only repainted on input or when the uptime second changes. Network activity marks the frame dirty so status indicators and the browser update promptly.
 - Fast paths keep the software compositor responsive even under QEMU/TCG: hardware `sqrtss` for corner anti-aliasing, span fills for rounded interiors, corner-only SDF evaluation for outlines, and shadows clipped to their visible strips around windows.
 - The calculator uses fixed-point integer math (no floating-point formatting dependency in the kernel path).
 - The font is pre-baked at build-tool time (`tools/gen_font.py`) from Inter (SIL OFL 1.1), keeping runtime simple.
+- The network core is `no_std`-compatible and hardware-independent (`NetDevice` trait), so host unit tests drive it with an in-memory mock NIC: DHCP handshake, ARP learning, ICMP echo, TCP checksums, URL parsing, redirects, chunked decoding and HTML extraction. The kernel passes a 2048-byte stack frame buffer to `NetDevice` and polls up to 32 RX frames per call.
+- PCI/MMIO setup maps the e1000 BAR with present+writable+PWT+PCD page-table entries in an unused PML4 slot rather than relying on the HHDM covering device memory. DMA ring/buffer addresses are computed as `virtual - HHDM offset`.
 - Power transitions render at ~25 fps for 2 seconds, then the kernel requests ACPI S5 soft-off (QEMU q35/Bochs/VirtualBox ports, `isa-debug-exit` fallback) or resets via the PS/2 controller pulse, the PCI reset control register and a triple-fault fallback. Restart in QEMU requires omitting `-no-reboot`, so `make qemu` reboots the ISO instead of exiting.
 - The kernel runs with the legacy 8259 PIC + PIT in uniprocessor mode and disables the local APIC so IRQ0/IRQ1/IRQ12 are delivered reliably under QEMU/TCG/WHPX.
 - Serial logs use a fixed-width prefix (`timestamp`, level, module), a stack-only formatter (no heap), and a UART probe at boot; markers used by automation are normal `INFO` messages on their own lines.
 
 ## Roadmap (next)
 
-- Better text editing/cursor movement
+- HTTPS/TLS and richer HTML/CSS reading (images, links between pages, tabs, bookmarks)
+- Better text editing/cursor movement in the URL and terminal fields
 - More robust memory manager
 - RTC clock / battery / storage drivers
 - ELF app loading / tasking

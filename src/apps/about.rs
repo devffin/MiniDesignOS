@@ -5,6 +5,7 @@ use crate::gfx::font::FontId;
 use crate::gfx::theme::Theme;
 use crate::gfx::widgets::{ButtonStyle, Widget};
 use crate::input::{KeyCode, KeyEvent};
+use crate::net::{NetPhase, NetStack};
 use crate::util::{format_bytes, format_uptime, TextBuf};
 use crate::wm::{AppContext, Command, SystemInfo};
 use alloc::string::ToString;
@@ -18,7 +19,7 @@ impl AboutApp {
         Self
     }
 
-    pub fn view(&self, area: Rect, theme: &Theme, info: &SystemInfo, ticks: u64) -> Vec<Widget> {
+    pub fn view(&self, area: Rect, theme: &Theme, info: &SystemInfo, ticks: u64, net: &NetStack) -> Vec<Widget> {
         let mut out = Vec::new();
         let pad = 24;
         let x = area.x + pad;
@@ -32,7 +33,7 @@ impl AboutApp {
             muted: false,
         });
         out.push(Widget::Label {
-            text: "Un système léger au design soigné".to_string(),
+            text: "Noyau Rust autonome, interface dessinée à la main".to_string(),
             rect: Rect::new(x + 62, area.y + 48, w - 62, 22),
             font: FontId::Body,
             muted: true,
@@ -47,6 +48,22 @@ impl AboutApp {
         let mut screen = TextBuf::<48>::new();
         let _ = core::fmt::Write::write_fmt(&mut screen, format_args!("{} × {}", info.width, info.height));
 
+        let net_status = net.status();
+        let network = match net_status.phase {
+            NetPhase::Online => {
+                let mut ip = TextBuf::<20>::new();
+                alloc::format!("En ligne · {}", net_status.ip.format(&mut ip))
+            }
+            NetPhase::Dhcp => "Connexion DHCP…".to_string(),
+            NetPhase::Failed => "Indisponible".to_string(),
+            NetPhase::Offline => {
+                if net_status.present {
+                    "Hors ligne".to_string()
+                } else {
+                    "Aucune carte réseau".to_string()
+                }
+            }
+        };
         let rows = [
             ("Version", info.version.to_string()),
             ("Build", info.build.to_string()),
@@ -57,15 +74,16 @@ impl AboutApp {
             ("Écran", screen.as_str().to_string()),
             ("Temps de session", uptime),
             ("Apparence", theme.mode.label().to_string()),
+            ("Réseau", network),
         ];
         let mut y = area.y + 98;
         for (k, v) in rows {
             out.push(Widget::Row {
                 key: k.to_string(),
                 value: v,
-                rect: Rect::new(x, y, w, 26),
+                rect: Rect::new(x, y, w, 22),
             });
-            y += 27;
+            y += 24;
         }
 
         let by = area.bottom() - 52;
@@ -105,7 +123,7 @@ mod tests {
         let theme = Theme::default();
         let r = AppKind::About.default_rect(1280, 720);
         let area = crate::gfx::canvas::Rect::new(r.x + 1, r.y + crate::wm::TITLE_H, r.w - 2, r.h - crate::wm::TITLE_H - 1);
-        let view = AboutApp::new().view(area, &theme, &info, 0);
+        let view = AboutApp::new().view(area, &theme, &info, 0, &crate::net::NetStack::new());
         let mut row_bottom = 0;
         let mut button_top = i32::MAX;
         for w in &view {

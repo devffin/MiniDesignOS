@@ -484,33 +484,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Soft radial glow, used sparingly behind the boot emblem.
-    pub fn radial_glow(&mut self, cx: f32, cy: f32, radius: f32, color: Rgb, max_alpha: u8) {
-        let x0 = clamp(floorf(cx - radius) as i32, self.clip.x, self.clip.right());
-        let y0 = clamp(floorf(cy - radius) as i32, self.clip.y, self.clip.bottom());
-        let x1 = clamp(ceilf(cx + radius) as i32, self.clip.x, self.clip.right());
-        let y1 = clamp(ceilf(cy + radius) as i32, self.clip.y, self.clip.bottom());
-        let r2 = radius * radius;
-        let inv_r = 1.0 / radius.max(0.001);
-        for py in y0..y1 {
-            let dy = py as f32 + 0.5 - cy;
-            let dy2 = dy * dy;
-            for px in x0..x1 {
-                let dx = px as f32 + 0.5 - cx;
-                let d2 = dx * dx + dy2;
-                if d2 >= r2 {
-                    continue;
-                }
-                let d = sqrtf(d2) * inv_r;
-                let falloff = (1.0 - d) * (1.0 - d);
-                let a = (falloff * max_alpha as f32) as u8;
-                if a > 0 {
-                    self.blend_unclipped(px, py, color, a);
-                }
-            }
-        }
-    }
-
     /// Rounded rectangle with a smooth vertical color gradient and AA corners.
     pub fn fill_rounded_gradient(
         &mut self,

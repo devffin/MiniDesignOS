@@ -7,6 +7,7 @@ use crate::gfx::font::FontId;
 use crate::gfx::theme::{Accent, ThemeMode};
 use crate::gfx::widgets::Widget;
 use crate::input::{KeyCode, KeyEvent, Layout};
+use crate::net::{format_mac, NetStack};
 use crate::util::{format_bytes, format_uptime, TextBuf};
 use crate::wm::{AppContext, Command};
 use alloc::string::{String, ToString};
@@ -64,9 +65,10 @@ impl TerminalApp {
         match cmd.as_str() {
             "aide" | "help" | "?" => {
                 self.push(
-                    "Commandes : aide, effacer, infos, apps, ouvrir <app>, calc <expr>,\n\
-                     theme sombre|clair, accent <couleur>, clavier azerty|qwerty,\n\
-                     echo <texte>, tempo, quitter, eteindre, redemarrer, veille",
+                    "Commandes : aide, effacer, infos, reseau, web [url], apps,\n\
+                     ouvrir <app>, calc <expr>, theme sombre|clair,\n\
+                     accent <couleur>, clavier azerty|qwerty, echo <texte>,\n\
+                     tempo, quitter, eteindre, redemarrer, veille",
                 );
             }
             "effacer" | "clear" | "cls" => self.lines.clear(),
@@ -81,18 +83,48 @@ impl TerminalApp {
                     total, ctx.info.width, ctx.info.height, uptime
                 ));
             }
-            "apps" => self.push("1 À propos   2 Terminal   3 Calculateur   4 Paramètres"),
+            "apps" => self.push("1 À propos   2 Terminal   3 Calculateur   4 Paramètres   5 Navigateur"),
+            "reseau" | "réseau" | "network" | "ip" => {
+                let status = ctx.net.status();
+                let mut ip = TextBuf::<20>::new();
+                let mut gw = TextBuf::<20>::new();
+                let mut dns = TextBuf::<20>::new();
+                let mut mac = TextBuf::<24>::new();
+                let ip_s = status.ip.format(&mut ip).to_string();
+                let gw_s = status.gateway.format(&mut gw).to_string();
+                let dns_s = status.dns.format(&mut dns).to_string();
+                let mac_s = format_mac(status.mac, &mut mac).to_string();
+                self.push(&alloc::format!(
+                    "Réseau : {} ({})\nIP : {}   Passerelle : {}   DNS : {}\nMAC : {}\nHTTP : {}   Trames : {} reçues / {} envoyées",
+                    status.phase.label(),
+                    if status.present { "carte e1000" } else { "aucune carte" },
+                    ip_s,
+                    gw_s,
+                    dns_s,
+                    mac_s,
+                    ctx.net.http.state.label(),
+                    ctx.net.rx_frames,
+                    ctx.net.tx_frames
+                ));
+            }
+            "web" | "navigateur" | "browser" | "http" | "fetch" => {
+                if !arg.is_empty() {
+                    ctx.net.request(arg, ctx.ticks);
+                }
+                return Some(Command::OpenApp(AppKind::Browser));
+            }
             "ouvrir" | "open" => {
                 let kind = match arg.to_ascii_lowercase().as_str() {
                     "apropos" | "à propos" | "about" | "1" => Some(AppKind::About),
                     "terminal" | "shell" | "2" => Some(AppKind::Terminal),
                     "calcul" | "calculateur" | "calc" | "3" => Some(AppKind::Calculator),
                     "reglages" | "réglages" | "parametres" | "paramètres" | "settings" | "4" => Some(AppKind::Settings),
+                    "navigateur" | "web" | "browser" | "internet" | "5" => Some(AppKind::Browser),
                     _ => None,
                 };
                 match kind {
                     Some(k) => return Some(Command::OpenApp(k)),
-                    None => self.push("Application inconnue. Essayez : ouvrir calcul"),
+                    None => self.push("Application inconnue. Essayez : ouvrir navigateur"),
                 }
             }
             "calc" => match eval_expr(arg) {
@@ -113,16 +145,16 @@ impl TerminalApp {
             }
             "accent" => {
                 let color = match arg.to_ascii_lowercase().as_str() {
-                    "bleu" | "blue" => Some(Accent::Blue),
-                    "violet" | "purple" => Some(Accent::Purple),
-                    "emeraude" | "émeraude" | "green" => Some(Accent::Green),
-                    "corail" | "coral" => Some(Accent::Coral),
+                    "vermillon" | "corail" | "coral" => Some(Accent::Coral),
+                    "encre" | "bleu" | "blue" => Some(Accent::Blue),
+                    "prune" | "violet" | "purple" => Some(Accent::Purple),
+                    "forêt" | "foret" | "vert" | "émeraude" | "emeraude" | "green" => Some(Accent::Green),
                     _ => None,
                 };
                 match color {
                     Some(c) if c != ctx.theme.accent => return Some(Command::SetAccent(c)),
                     Some(_) => self.push("Couleur déjà active"),
-                    None => self.push("Usage : accent bleu|violet|émeraude|corail"),
+                    None => self.push("Usage : accent vermillon|encre|prune|forêt"),
                 }
             }
             "clavier" | "layout" => {
@@ -151,7 +183,8 @@ impl TerminalApp {
         None
     }
 
-    pub fn view(&self, area: Rect) -> Vec<Widget> {
+    pub fn view(&self, area: Rect, theme: &crate::gfx::theme::Theme, net: &NetStack) -> Vec<Widget> {
+        let _ = theme;
         let mut out = Vec::new();
         let pad = 14;
         let input_h = 38;
@@ -168,6 +201,20 @@ impl TerminalApp {
                 muted: !line.starts_with('>'),
             });
         }
+
+        // Subtle network hint in the top-right corner of the terminal.
+        let net_label = alloc::format!(
+            "{} · {}",
+            if net.status().present { "e1000" } else { "sans NIC" },
+            net.status().phase.label()
+        );
+        let label_w = crate::gfx::font::text_width(&net_label, FontId::Tiny) + 4;
+        out.push(Widget::Label {
+            text: net_label,
+            rect: Rect::new(area.right() - pad - label_w, area.y + 8, label_w, LINE_H),
+            font: FontId::Tiny,
+            muted: true,
+        });
 
         let prompt = alloc::format!("> {}", self.input);
         out.push(Widget::Field {
@@ -243,7 +290,8 @@ mod tests {
         let mut layout = Layout::Azerty;
         let mut app = TerminalApp::new();
         let mut focus_index = 0usize;
-        let mut ctx = AppContext { theme: &mut theme, layout: &mut layout, info: &info, ticks: 100, focus_index: &mut focus_index, log: |_| {} };
+        let mut net = NetStack::new();
+        let mut ctx = AppContext { theme: &mut theme, layout: &mut layout, info: &info, ticks: 100, focus_index: &mut focus_index, net: &mut net, log: |_| {} };
         let command = app.execute(cmd, &mut ctx);
         if let Some(c) = command {
             app.push(&alloc::format!("CMD:{:?}", c));
@@ -264,7 +312,7 @@ mod tests {
     fn commands_return_actions() {
         let (_, lines) = run("ouvrir calcul");
         assert!(lines.iter().any(|l| l.contains("Calculator")));
-        let (_, lines) = run("theme clair");
+        let (_, lines) = run("theme sombre");
         assert!(lines.iter().any(|l| l.contains("ToggleTheme")));
         let (_, lines) = run("eteindre");
         assert!(lines.iter().any(|l| l.contains("Shutdown")));

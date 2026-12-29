@@ -1,4 +1,5 @@
-//! macOS-inspired dual theme (dark / light) with selectable accents.
+//! "Atelier" dual theme: warm paper light and warm ink dark, with a restrained
+//! editorial palette and selectable accents. No glossy macOS-like tokens.
 
 use super::color::Rgb;
 
@@ -33,27 +34,28 @@ pub enum Accent {
 }
 
 impl Accent {
-    pub const ALL: [Accent; 4] = [Self::Blue, Self::Purple, Self::Green, Self::Coral];
+    pub const ALL: [Accent; 4] = [Self::Coral, Self::Blue, Self::Purple, Self::Green];
 
     pub const fn color(self, mode: ThemeMode) -> Rgb {
         match (mode, self) {
-            (ThemeMode::Dark, Self::Blue) => Rgb::hex(0x0a84ff),
-            (ThemeMode::Dark, Self::Purple) => Rgb::hex(0xbf5af2),
-            (ThemeMode::Dark, Self::Green) => Rgb::hex(0x30d158),
-            (ThemeMode::Dark, Self::Coral) => Rgb::hex(0xff453a),
-            (ThemeMode::Light, Self::Blue) => Rgb::hex(0x007aff),
-            (ThemeMode::Light, Self::Purple) => Rgb::hex(0xaf52de),
-            (ThemeMode::Light, Self::Green) => Rgb::hex(0x248a3d),
-            (ThemeMode::Light, Self::Coral) => Rgb::hex(0xff3b30),
+            // Restrained ink/earth tones rather than saturated system colours.
+            (ThemeMode::Light, Self::Blue) => Rgb::hex(0x33587f),
+            (ThemeMode::Light, Self::Purple) => Rgb::hex(0x6e447e),
+            (ThemeMode::Light, Self::Green) => Rgb::hex(0x3a6649),
+            (ThemeMode::Light, Self::Coral) => Rgb::hex(0xbc4529),
+            (ThemeMode::Dark, Self::Blue) => Rgb::hex(0x7c9cc4),
+            (ThemeMode::Dark, Self::Purple) => Rgb::hex(0xb58ac9),
+            (ThemeMode::Dark, Self::Green) => Rgb::hex(0x7fa88b),
+            (ThemeMode::Dark, Self::Coral) => Rgb::hex(0xe8643e),
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Blue => "Bleu",
-            Self::Purple => "Violet",
-            Self::Green => "Émeraude",
-            Self::Coral => "Corail",
+            Self::Blue => "Encre",
+            Self::Purple => "Prune",
+            Self::Green => "Forêt",
+            Self::Coral => "Vermillon",
         }
     }
 
@@ -91,37 +93,39 @@ impl Theme {
         let (canvas, canvas_gradient, bar, surface, surface_alt, titlebar, border,
              separator, text, text_muted, button, button_hover, shadow, accent_text) =
             match mode {
+                // Warm ink: charcoal with brown undertones.
                 ThemeMode::Dark => (
-                    Rgb::hex(0x161618), // almost-black neutral canvas
-                    Rgb::hex(0x1d1d21),
-                    Rgb::hex(0x202024),
-                    Rgb::hex(0x26262a),
-                    Rgb::hex(0x2e2e33),
-                    Rgb::hex(0x2b2b30),
-                    Rgb::hex(0x424247),
-                    Rgb::hex(0x38383d),
-                    Rgb::hex(0xf5f5f7),
-                    Rgb::hex(0x98989f),
-                    Rgb::hex(0x35353b),
-                    Rgb::hex(0x42424a),
+                    Rgb::hex(0x161411),
+                    Rgb::hex(0x191713),
+                    Rgb::hex(0x201d18),
+                    Rgb::hex(0x23201b),
+                    Rgb::hex(0x2d2922),
+                    Rgb::hex(0x1e1b17),
+                    Rgb::hex(0x4a4237),
+                    Rgb::hex(0x373129),
+                    Rgb::hex(0xf2ebdf),
+                    Rgb::hex(0xa39887),
+                    Rgb::hex(0x2e2a22),
+                    Rgb::hex(0x3a342a),
                     Rgb::hex(0x000000),
-                    Rgb::hex(0xffffff),
+                    Rgb::hex(0x1a130e),
                 ),
+                // Warm paper: uncoated off-white with sepia ink.
                 ThemeMode::Light => (
-                    Rgb::hex(0xe9e9ee),
-                    Rgb::hex(0xf1f1f5),
-                    Rgb::hex(0xf6f6f9),
-                    Rgb::hex(0xffffff),
-                    Rgb::hex(0xf2f2f6),
-                    Rgb::hex(0xfafafc),
-                    Rgb::hex(0xd2d2da),
-                    Rgb::hex(0xe4e4ea),
-                    Rgb::hex(0x1d1d1f),
-                    Rgb::hex(0x6e6e75),
-                    Rgb::hex(0xebebf0),
-                    Rgb::hex(0xdcdce4),
-                    Rgb::hex(0x2c2c3a),
-                    Rgb::hex(0xffffff),
+                    Rgb::hex(0xe9e1d3),
+                    Rgb::hex(0xe2d9c9),
+                    Rgb::hex(0xf5f0e7),
+                    Rgb::hex(0xfcf9f3),
+                    Rgb::hex(0xf1ebe0),
+                    Rgb::hex(0xf5f0e7),
+                    Rgb::hex(0xa99d8b),
+                    Rgb::hex(0xd9d0c1),
+                    Rgb::hex(0x1f1b16),
+                    Rgb::hex(0x726758),
+                    Rgb::hex(0xeee7da),
+                    Rgb::hex(0xe3d9c8),
+                    Rgb::hex(0x4a3b2b),
+                    Rgb::hex(0xfff9f1),
                 ),
             };
         Self {
@@ -145,25 +149,14 @@ impl Theme {
         }
     }
 
-    /// Traffic-light dots in the titlebar (close, minimize, maximize).
-    pub const fn traffic_dots(&self) -> [Rgb; 3] {
-        match self.mode {
-            ThemeMode::Dark => [
-                Rgb::hex(0xff5f57),
-                Rgb::hex(0xfebc2e),
-                Rgb::hex(0x28c840),
-            ],
-            ThemeMode::Light => [
-                Rgb::hex(0xff5f57),
-                Rgb::hex(0xfebc2e),
-                Rgb::hex(0x28c840),
-            ],
-        }
+    /// Monochrome glyph colour used by window controls.
+    pub const fn control_glyph(&self) -> Rgb {
+        self.text_muted
     }
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::new(ThemeMode::Dark, Accent::Blue)
+        Self::new(ThemeMode::Light, Accent::Coral)
     }
 }

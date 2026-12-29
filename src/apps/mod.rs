@@ -1,13 +1,16 @@
 //! Built-in applications for MiniDesignOS.
 
 pub mod about;
+pub mod browser;
 pub mod calculator;
 pub mod settings;
 pub mod terminal;
 
 use crate::gfx::canvas::Rect;
+use crate::gfx::theme::Theme;
 use crate::gfx::widgets::Widget;
 use crate::input::{KeyEvent, Layout};
+use crate::net::NetStack;
 use crate::wm::{AppContext, Command, SystemInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,10 +19,17 @@ pub enum AppKind {
     Terminal,
     Calculator,
     Settings,
+    Browser,
 }
 
 impl AppKind {
-    pub const ALL: [AppKind; 4] = [Self::About, Self::Terminal, Self::Calculator, Self::Settings];
+    pub const ALL: [AppKind; 5] = [
+        Self::About,
+        Self::Terminal,
+        Self::Calculator,
+        Self::Settings,
+        Self::Browser,
+    ];
 
     pub const fn title(self) -> &'static str {
         match self {
@@ -27,6 +37,7 @@ impl AppKind {
             Self::Terminal => "Terminal",
             Self::Calculator => "Calculateur",
             Self::Settings => "Paramètres",
+            Self::Browser => "Navigateur",
         }
     }
 
@@ -36,15 +47,17 @@ impl AppKind {
             Self::Terminal => "Terminal",
             Self::Calculator => "Calculateur",
             Self::Settings => "Paramètres",
+            Self::Browser => "Navigateur",
         }
     }
 
     pub fn default_rect(self, screen_w: i32, screen_h: i32) -> Rect {
         match self {
-            Self::About => centered(screen_w, screen_h, 560, 450),
-            Self::Terminal => { let r = centered(screen_w, screen_h, 680, 420); Rect::new(r.x+48, r.y+24, r.w, r.h) },
-            Self::Calculator => { let r = centered(screen_w, screen_h, 320, 430); Rect::new(r.x-60, r.y-10, r.w, r.h) },
-            Self::Settings => { let r = centered(screen_w, screen_h, 600, 520); Rect::new(r.x+30, r.y+40, r.w, r.h) },
+            Self::About => centered(screen_w, screen_h, 570, 460),
+            Self::Terminal => { let r = centered(screen_w, screen_h, 700, 430); Rect::new(r.x+42, r.y+20, r.w, r.h) },
+            Self::Calculator => { let r = centered(screen_w, screen_h, 330, 440); Rect::new(r.x-64, r.y-8, r.w, r.h) },
+            Self::Settings => { let r = centered(screen_w, screen_h, 620, 530); Rect::new(r.x+26, r.y+34, r.w, r.h) },
+            Self::Browser => { let r = centered(screen_w, screen_h, 860, 560); Rect::new(r.x-20, r.y+8, r.w, r.h) },
         }
     }
 
@@ -63,6 +76,7 @@ pub enum AppState {
     Terminal(terminal::TerminalApp),
     Calculator(calculator::CalculatorApp),
     Settings(settings::SettingsApp),
+    Browser(browser::BrowserApp),
 }
 
 impl AppState {
@@ -72,6 +86,7 @@ impl AppState {
             AppKind::Terminal => Self::Terminal(terminal::TerminalApp::new()),
             AppKind::Calculator => Self::Calculator(calculator::CalculatorApp::new()),
             AppKind::Settings => Self::Settings(settings::SettingsApp::new()),
+            AppKind::Browser => Self::Browser(browser::BrowserApp::new()),
         }
     }
 
@@ -81,15 +96,25 @@ impl AppState {
             Self::Terminal(_) => AppKind::Terminal,
             Self::Calculator(_) => AppKind::Calculator,
             Self::Settings(_) => AppKind::Settings,
+            Self::Browser(_) => AppKind::Browser,
         }
     }
 
-    pub fn view(&self, area: Rect, theme: &crate::gfx::theme::Theme, info: &SystemInfo, layout: Layout, ticks: u64) -> alloc::vec::Vec<Widget> {
+    pub fn view(
+        &self,
+        area: Rect,
+        theme: &Theme,
+        info: &SystemInfo,
+        layout: Layout,
+        ticks: u64,
+        net: &NetStack,
+    ) -> alloc::vec::Vec<Widget> {
         match self {
-            Self::About(a) => a.view(area, theme, info, ticks),
-            Self::Terminal(a) => a.view(area),
+            Self::About(a) => a.view(area, theme, info, ticks, net),
+            Self::Terminal(a) => a.view(area, theme, net),
             Self::Calculator(a) => a.view(area, theme),
-            Self::Settings(a) => a.view(area, theme, info, layout),
+            Self::Settings(a) => a.view(area, theme, info, layout, net),
+            Self::Browser(a) => a.view(area, theme, net),
         }
     }
 
@@ -99,6 +124,7 @@ impl AppState {
             Self::Terminal(a) => a.on_key(ev, ctx),
             Self::Calculator(a) => a.on_key(ev, ctx),
             Self::Settings(a) => a.on_key(ev, ctx),
+            Self::Browser(a) => a.on_key(ev, ctx),
         }
     }
 }

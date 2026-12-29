@@ -10,15 +10,18 @@ use crate::gfx::font::{self, FontId};
 use crate::gfx::theme::{Accent, Theme, ThemeMode};
 use crate::gfx::widgets::{self, ButtonStyle, Widget};
 use crate::input::{KeyCode, KeyEvent, Layout, MouseButtons, MousePacket};
+use crate::net::{NetPhase, NetStack};
 use crate::power::PowerAction;
-use crate::util::{format_bytes, format_uptime, TextBuf};
+use crate::util::{format_uptime, TextBuf};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
 pub const MENU_H: i32 = 34;
-pub const TITLE_H: i32 = 40;
+pub const TITLE_H: i32 = 38;
 /// Window corner radius (also used for shadows and the focus outline).
-pub const WINDOW_RADIUS: i32 = 14;
+/// Deliberately small: the redesign favours crisp editorial edges over
+/// rounded cards.
+pub const WINDOW_RADIUS: i32 = 5;
 
 /// Launcher geometry (shared by rendering and mouse hit-testing).
 const LAUNCHER_X: i32 = 8;
@@ -28,7 +31,7 @@ const LAUNCHER_HEADER_H: i32 = 32;
 const LAUNCHER_ROW_H: i32 = 32;
 const LAUNCHER_PAD: i32 = 8;
 
-/// Clickable traffic-light hit radius (drawn dot radius is smaller).
+/// Clickable hit radius of the monochrome window controls (close, minimize, maximize).
 const TRAFFIC_HIT_R: i32 = 9;
 
 /// Power submenu geometry (shared by rendering and mouse hit-testing). It
@@ -92,6 +95,7 @@ pub struct AppContext<'a> {
     /// Apps may move it (e.g. calculator arrow-key grid) and the window
     /// manager reuses it to draw the focus ring.
     pub focus_index: &'a mut usize,
+    pub net: &'a mut NetStack,
     pub log: fn(&str),
 }
 
@@ -100,7 +104,7 @@ pub struct Window {
     pub rect: Rect,
     pub focus_index: usize,
     pub minimized: bool,
-    /// Geometry saved before maximize (green traffic light), if maximized.
+    /// Geometry saved before maximize (the `+` control), if maximized.
     pub restore_rect: Option<Rect>,
 }
 
@@ -198,13 +202,14 @@ impl MenuItem {
     }
 }
 
-const POWER_ITEM_INDEX: usize = 6;
+const POWER_ITEM_INDEX: usize = 7;
 
-const MENU_ITEMS: [MenuItem; 7] = [
+const MENU_ITEMS: [MenuItem; 8] = [
     MenuItem::App(AppKind::About),
     MenuItem::App(AppKind::Terminal),
     MenuItem::App(AppKind::Calculator),
     MenuItem::App(AppKind::Settings),
+    MenuItem::App(AppKind::Browser),
     MenuItem::ToggleTheme,
     MenuItem::ToggleLayout,
     MenuItem::Power,
@@ -226,16 +231,6 @@ impl PowerItem {
             Self::Restart => "Redémarrer",
             Self::Sleep => "Mettre en veille",
             Self::Cancel => "Annuler",
-        }
-    }
-
-    /// Semantic dot color drawn before each action label.
-    const fn dot_color(self) -> Option<Rgb> {
-        match self {
-            Self::Shutdown => Some(Rgb::hex(0xff5f57)),
-            Self::Restart => Some(Rgb::hex(0xfebc2e)),
-            Self::Sleep => Some(Rgb::hex(0x5e9cff)),
-            Self::Cancel => None,
         }
     }
 }
@@ -266,6 +261,9 @@ pub struct Desktop {
     pub mouse_y: i32,
     pub mouse_buttons: MouseButtons,
     drag: Option<DragState>,
+    /// Portable network stack owned by the desktop; the kernel pumps frames
+    /// into it and apps read status / start HTTP requests through it.
+    pub net: NetStack,
     pub log: fn(&str),
 }
 
@@ -287,6 +285,7 @@ impl Desktop {
             mouse_y: height / 2,
             mouse_buttons: MouseButtons::default(),
             drag: None,
+            net: NetStack::new(),
             log,
         }
     }
@@ -460,7 +459,15 @@ impl Desktop {
     fn active_widget_count(&self, info: &SystemInfo, ticks: u64) -> usize {
         let Some(pos) = self.focused else { return 0 };
         let win = &self.windows[pos];
-        widgets::focus_ids(&win.state.view(win.content_rect(), &self.theme, info, self.layout, ticks)).len()
+        widgets::focus_ids(&win.state.view(
+            win.content_rect(),
+            &self.theme,
+            info,
+            self.layout,
+            ticks,
+            &self.net,
+        ))
+        .len()
     }
 
     /// Handle a key press. Returns a power action when the user chose one.
@@ -542,6 +549,7 @@ impl Desktop {
                 KeyCode::F2 => return self.apply(Command::OpenApp(AppKind::Terminal), info, ticks),
                 KeyCode::F3 => return self.apply(Command::OpenApp(AppKind::Calculator), info, ticks),
                 KeyCode::F4 => return self.apply(Command::OpenApp(AppKind::Settings), info, ticks),
+                KeyCode::F5 => return self.apply(Command::OpenApp(AppKind::Browser), info, ticks),
                 KeyCode::Tab => { self.cycle_focus(ev.shift); return None; }
                 KeyCode::Q => return self.apply(Command::CloseFocused, info, ticks),
                 KeyCode::M => return self.apply(Command::ToggleTheme, info, ticks),
@@ -636,6 +644,7 @@ impl Desktop {
                 info,
                 ticks,
                 focus_index: &mut win.focus_index,
+                net: &mut self.net,
                 log: self.log,
             };
             let cmd = win.state.on_key(ev, &mut ctx);
@@ -747,8 +756,8 @@ impl Desktop {
     }
 
     fn applications_rect(&self) -> Rect {
-        // Covers the "Applications" label and its "Alt + Espace" hint.
-        Rect::new(152, 0, 200, MENU_H)
+        // Covers the "Applications" label in the menu bar.
+        Rect::new(140, 0, 124, MENU_H)
     }
 
     fn launcher_item_at(&self, mx: i32, my: i32) -> Option<usize> {
@@ -842,7 +851,7 @@ impl Desktop {
         // Clicking anywhere in a window focuses and raises it.
         self.focus_window(pos);
 
-        // Titlebar: traffic lights first, then window drag.
+        // Titlebar: monochrome controls first, then window drag.
         if my < r.y + TITLE_H {
             let cy = r.y + TITLE_H / 2;
             for i in 0..3 {
@@ -885,7 +894,7 @@ impl Desktop {
         // Build the current view to find the focusable widget under the pointer.
         let view = {
             let win = &self.windows[pos];
-            win.state.view(win.content_rect(), &self.theme, info, self.layout, ticks)
+            win.state.view(win.content_rect(), &self.theme, info, self.layout, ticks, &self.net)
         };
         let mut hit: Option<(usize, bool)> = None;
         let mut focus_idx = 0usize;
@@ -922,6 +931,7 @@ impl Desktop {
                 info,
                 ticks,
                 focus_index: &mut win.focus_index,
+                net: &mut self.net,
                 log: self.log,
             };
             win.state.on_key(ev, &mut ctx)
@@ -979,37 +989,66 @@ impl Desktop {
 
     fn render_menu_bar(&self, canvas: &mut Canvas<'_>, info: &SystemInfo, ticks: u64) {
         let t = &self.theme;
+        let base = Rect::new(0, 0, 0, MENU_H);
+        let baseline_body = widgets::baseline(base, FontId::Body);
+        let baseline_small = widgets::baseline(base, FontId::Small);
+        let baseline_tiny = widgets::baseline(base, FontId::Tiny);
+
         canvas.fill_rect(0, 0, self.screen_w, MENU_H, t.bar);
         canvas.fill_rect_alpha(0, MENU_H - 1, self.screen_w, 1, t.border, 255);
 
-        // Mini emblem (scaled down version of the boot logo).
-        canvas.draw_logo(19.0, MENU_H as f32 / 2.0, 18.0, t.accent_color, t.accent_text);
-        canvas.draw_text("MiniDesignOS", 35, widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Small), FontId::Small, t.text);
-        canvas.draw_text("Applications", 165, widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Body), FontId::Body, if self.menu_open { t.accent_color } else { t.text_muted });
-        canvas.draw_text("Alt + Espace", 275, widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Tiny), FontId::Tiny, t.text_muted);
+        // Left: emblem + wordmark, hairline rule, Applications menu.
+        canvas.draw_logo(17.0, MENU_H as f32 / 2.0, 17.0, t.accent_color, t.accent_text);
+        canvas.draw_text("MiniDesignOS", 32, baseline_small, FontId::Small, t.text);
+        let rule_x = 32 + font::text_width("MiniDesignOS", FontId::Small) + 14;
+        canvas.fill_rect_alpha(rule_x, 9, 1, MENU_H - 18, t.separator, 255);
+        let apps_x = rule_x + 14;
+        canvas.draw_text(
+            "Applications",
+            apps_x,
+            baseline_body,
+            FontId::Body,
+            if self.menu_open { t.accent_color } else { t.text },
+        );
+        if self.menu_open {
+            let w = font::text_width("Applications", FontId::Body);
+            canvas.fill_rect_alpha(apps_x, MENU_H - 5, w, 2, t.accent_color, 255);
+        }
 
-        // Right-aligned status cluster, laid out from measured text widths so
-        // nothing overlaps regardless of label length.
-        let baseline_body = widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Body);
-        let baseline_small = widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Small);
-
+        // Right-aligned status cluster, laid out from measured text widths.
         let mode_label = t.mode.label();
-        let mode_x = self.screen_w - 16 - font::text_width(mode_label, FontId::Body);
-        canvas.draw_text(mode_label, mode_x, baseline_body, FontId::Body, t.text_muted);
+        let mode_x = self.screen_w - 16 - font::text_width(mode_label, FontId::Small);
+        canvas.draw_text(mode_label, mode_x, baseline_small, FontId::Small, t.text_muted);
 
-        let dot_x = mode_x - 12;
-        canvas.fill_circle(dot_x as f32, MENU_H as f32 / 2.0, 4.0, t.accent_color);
+        let status = self.net.status();
+        let (net_label, net_color, has_dot) = match status.phase {
+            NetPhase::Online => ("En ligne", t.accent_color, true),
+            NetPhase::Dhcp => ("Connexion…", t.text_muted, true),
+            NetPhase::Failed => ("Réseau indisponible", t.text_muted, false),
+            NetPhase::Offline => {
+                if status.present {
+                    ("Hors ligne", t.text_muted, false)
+                } else {
+                    ("Sans réseau", t.text_muted, false)
+                }
+            }
+        };
+        let net_w = font::text_width(net_label, FontId::Small);
+        let net_text_x = mode_x - 18 - net_w;
+        canvas.draw_text(net_label, net_text_x, baseline_small, FontId::Small, if has_dot { net_color } else { t.text_muted });
+        let separator_x = net_text_x - 12;
+        if has_dot {
+            canvas.fill_circle((separator_x - 6) as f32, MENU_H as f32 / 2.0, 2.6, net_color);
+        }
 
         let layout_label = self.layout.label();
-        let layout_x = dot_x - 14 - font::text_width(layout_label, FontId::Small);
-        canvas.draw_text(layout_label, layout_x, baseline_small, FontId::Small, t.text_muted);
+        let layout_x = separator_x - 14 - font::text_width(layout_label, FontId::Tiny);
+        canvas.draw_text(layout_label, layout_x, baseline_tiny, FontId::Tiny, t.text_muted);
 
         let mut buf = TextBuf::<32>::new();
         let uptime = format_uptime(ticks.saturating_sub(info.boot_ticks), &mut buf);
-        let up_x = layout_x - 18 - font::text_width(uptime, FontId::Body);
-        canvas.draw_text(uptime, up_x, baseline_body, FontId::Body, t.text);
-        let arrow_x = up_x - font::text_width("↑", FontId::Body) - 6;
-        canvas.draw_text("↑", arrow_x, baseline_body, FontId::Body, t.text_muted);
+        let up_x = layout_x - 14 - font::text_width(uptime, FontId::Small);
+        canvas.draw_text(uptime, up_x, baseline_small, FontId::Small, t.text);
     }
 
     fn render_window(&self, canvas: &mut Canvas<'_>, win: &Window, focused: bool, info: &SystemInfo, ticks: u64) {
@@ -1017,48 +1056,64 @@ impl Desktop {
         let r = win.rect;
         let radius = WINDOW_RADIUS;
 
-        // Layered soft shadow, clipped to the visible strips around the window.
-        let shadow_alpha = if t.mode == ThemeMode::Dark { 90 } else { 34 };
+        // Restrained shadow: a crisp offset edge rather than a milky glow.
+        let shadow_col = if t.mode == ThemeMode::Dark {
+            Rgb::hex(0x000000)
+        } else {
+            t.shadow
+        };
         let layers = [
-            (14, 2, ((12 * shadow_alpha) / 100) as u8),
-            (9, 2, ((22 * shadow_alpha) / 100) as u8),
-            (5, 2, ((34 * shadow_alpha) / 100) as u8),
+            (4, 2, if t.mode == ThemeMode::Dark { 26 } else { 16 }),
+            (2, 1, if t.mode == ThemeMode::Dark { 20 } else { 12 }),
         ];
-        draw_soft_shadow(canvas, r, radius, &layers, t.shadow);
+        draw_soft_shadow(canvas, r, radius, &layers, shadow_col);
 
-        // Outer surface, then titlebar with rounded top corners only: draw a
-        // taller rounded rect and restore the surface underneath the titlebar.
+        // Flat paper surface with a compact title strip.
         canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, t.surface);
         canvas.fill_rounded_rect(r.x, r.y, r.w, TITLE_H + radius, radius, t.titlebar);
         canvas.fill_rect(r.x, r.y + TITLE_H, r.w, radius, t.surface);
 
-        // Traffic lights: red closes, yellow minimizes, green maximizes.
-        let dots = t.traffic_dots();
+        // Monochrome window controls (close, minimize, maximize). Same hit
+        // targets as before but drawn as small square buttons with glyphs.
         let cy = r.y + TITLE_H / 2;
-        for (i, c) in dots.iter().enumerate() {
-            let cx = r.x + 18 + (i as i32) * 18;
-            let alpha = if focused { 255 } else { 120 };
-            canvas.fill_circle_alpha(cx as f32, cy as f32, 5.2, *c, alpha);
-            if focused {
-                let dx = self.mouse_x - cx;
-                let dy = self.mouse_y - cy;
-                if dx * dx + dy * dy <= TRAFFIC_HIT_R * TRAFFIC_HIT_R {
-                    let glyph = match i {
-                        0 => "×",
-                        1 => "−",
-                        _ => "+",
-                    };
-                    canvas.draw_text_centered(glyph, cx, cy + 4, FontId::Tiny, Rgb::hex(0x1b1b1f));
-                }
+        for i in 0..3 {
+            let cx = r.x + 18 + i * 18;
+            let dx = self.mouse_x - cx;
+            let dy = self.mouse_y - cy;
+            let hovered = focused && dx * dx + dy * dy <= TRAFFIC_HIT_R * TRAFFIC_HIT_R;
+            if hovered {
+                canvas.fill_rounded_rect(cx - 10, cy - 10, 20, 20, 3, t.button_hover);
             }
+            let glyph = match i {
+                0 => "×",
+                1 => "−",
+                _ => "+",
+            };
+            let glyph_col = if hovered {
+                t.text
+            } else if focused {
+                t.control_glyph()
+            } else {
+                t.separator
+            };
+            canvas.draw_text_centered(glyph, cx, cy + 4, FontId::Small, glyph_col);
         }
 
+        // Left-aligned editorial title, with a small kind marker.
         let title = win.state.kind().title();
-        canvas.draw_text_centered(title, r.center_x(), widgets::baseline(Rect::new(0, r.y, 0, TITLE_H), FontId::Small), FontId::Small, if focused { t.text } else { t.text_muted });
+        let title_x = r.x + 68;
+        canvas.fill_rect_alpha(title_x - 10, cy - 5, 2, 10, if focused { t.accent_color } else { t.separator }, 255);
+        canvas.draw_text(
+            title,
+            title_x,
+            widgets::baseline(Rect::new(0, r.y, 0, TITLE_H), FontId::Small),
+            FontId::Small,
+            if focused { t.text } else { t.text_muted },
+        );
 
         // Clip to content area and render the app's widgets.
         canvas.set_clip(win.content_rect());
-        let view = win.state.view(win.content_rect(), t, info, self.layout, ticks);
+        let view = win.state.view(win.content_rect(), t, info, self.layout, ticks, &self.net);
         let focus_ids = widgets::focus_ids(&view);
         let active_id = focus_ids.get(win.focus_index).copied();
         for w in &view {
@@ -1067,9 +1122,12 @@ impl Desktop {
         }
         canvas.reset_clip();
 
-        // Separator and rounded outline go last so widgets can never cover them.
-        canvas.fill_rect_alpha(r.x + 2, r.y + TITLE_H, r.w - 4, 1, t.separator, 255);
-        let (thickness, color) = if focused { (1.5, t.border) } else { (1.0, t.separator) };
+        // Hairline title separator, outline, and an accent rule on the focused window.
+        canvas.fill_rect_alpha(r.x + 1, r.y + TITLE_H, r.w - 2, 1, t.separator, 255);
+        if focused {
+            canvas.fill_rect_alpha(r.x + radius, r.y + 1, r.w - radius * 2, 2, t.accent_color, 255);
+        }
+        let (thickness, color) = if focused { (1.0, t.border) } else { (1.0, t.separator) };
         canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, radius, thickness, color);
     }
 
@@ -1082,44 +1140,54 @@ impl Desktop {
         // Header + one row per item + bottom padding.
         let h = LAUNCHER_HEADER_H + MENU_ITEMS.len() as i32 * row_h + LAUNCHER_PAD;
         let base = Rect::new(x, y, w, h);
-        draw_soft_shadow(canvas, base, 12, &[(12, 0, 12), (7, 0, 26)], t.shadow);
-        canvas.fill_rounded_rect(x, y, w, h, 12, t.surface);
-        canvas.stroke_rounded_rect(x, y, w, h, 12, 1.0, t.border);
+        draw_soft_shadow(canvas, base, 5, &[(5, 1, 18), (2, 0, 14)], t.shadow);
+        canvas.fill_rounded_rect(x, y, w, h, 5, t.surface);
+        canvas.stroke_rounded_rect(x, y, w, h, 5, 1.0, t.border);
 
-        canvas.draw_text("Menu système", x + 14, y + 16, FontId::Small, t.text_muted);
+        canvas.draw_text("Applications", x + 14, y + 16, FontId::Small, t.text_muted);
+        canvas.draw_text_right(
+            "Échap pour fermer",
+            x + w - 14,
+            y + 16,
+            FontId::Tiny,
+            t.text_muted,
+        );
         canvas.fill_rect_alpha(x + 12, y + 26, w - 24, 1, t.separator, 255);
 
         for (i, item) in MENU_ITEMS.iter().enumerate() {
             let ry = y + LAUNCHER_HEADER_H + i as i32 * row_h;
+            let row_rect = Rect::new(0, ry, 0, row_h - 2);
             let active = i == self.menu_cursor || (self.power_open && i == POWER_ITEM_INDEX);
             if active {
-                canvas.fill_rounded_rect(x + 8, ry, w - 16, row_h - 2, 8, t.accent_color);
-                canvas.draw_text(item.label(), x + 18, widgets::baseline(Rect::new(0, ry, 0, row_h - 2), FontId::Body), FontId::Body, t.accent_text);
-            } else {
-                canvas.draw_text(item.label(), x + 18, widgets::baseline(Rect::new(0, ry, 0, row_h - 2), FontId::Body), FontId::Body, t.text);
+                canvas.fill_rounded_rect(x + 6, ry, w - 12, row_h - 2, 3, t.accent_color);
             }
+            let (label_col, hint_col) = if active {
+                (t.accent_text, t.accent_text)
+            } else {
+                (t.text, t.text_muted)
+            };
+            canvas.draw_text(item.label(), x + 18, widgets::baseline(row_rect, FontId::Body), FontId::Body, label_col);
             let hint = match item {
                 MenuItem::App(AppKind::About) => "Alt+F1",
                 MenuItem::App(AppKind::Terminal) => "Alt+F2",
                 MenuItem::App(AppKind::Calculator) => "Alt+F3",
                 MenuItem::App(AppKind::Settings) => "Alt+F4",
+                MenuItem::App(AppKind::Browser) => "Alt+F5",
                 MenuItem::ToggleTheme => "Alt+M",
                 MenuItem::ToggleLayout => "Alt+L",
                 MenuItem::Power => "Alt+Suppr",
             };
-            canvas.draw_text_right(hint, x + w - 18, widgets::baseline(Rect::new(0, ry, 0, row_h - 2), FontId::Small), FontId::Small,
-                if active { t.accent_text } else { t.text_muted });
+            canvas.draw_text_right(hint, x + w - 18, widgets::baseline(row_rect, FontId::Small), FontId::Small, hint_col);
         }
-        let _ = format_bytes;
     }
 
     /// Cascading power submenu: Éteindre, Redémarrer, Mettre en veille, Annuler.
     fn render_power_menu(&self, canvas: &mut Canvas<'_>) {
         let t = &self.theme;
         let r = self.power_menu_rect();
-        draw_soft_shadow(canvas, r, 12, &[(12, 0, 12), (7, 0, 26)], t.shadow);
-        canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 12, t.surface);
-        canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 12, 1.0, t.border);
+        draw_soft_shadow(canvas, r, 5, &[(5, 1, 18), (2, 0, 14)], t.shadow);
+        canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5, t.surface);
+        canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 5, 1.0, t.border);
 
         canvas.draw_text("Alimentation", r.x + 14, r.y + 21, FontId::Small, t.text_muted);
         canvas.fill_rect_alpha(r.x + 12, r.y + 28, r.w - 24, 1, t.separator, 255);
@@ -1129,7 +1197,7 @@ impl Desktop {
             let row = Rect::new(r.x + 6, ry, r.w - 12, POWER_ROW_H - 4);
             let active = i == self.power_cursor;
             if active {
-                canvas.fill_rounded_rect(row.x, row.y, row.w, row.h, 8, t.accent_color);
+                canvas.fill_rounded_rect(row.x, row.y, row.w, row.h, 3, t.accent_color);
             }
             if i == POWER_CANCEL_INDEX {
                 // Hairline separator above "Annuler".
@@ -1143,12 +1211,16 @@ impl Desktop {
             } else {
                 t.text
             };
-            if let Some(dot) = item.dot_color() {
-                let dot_col = if active { t.accent_text } else { dot };
-                canvas.fill_circle((row.x + 16) as f32, row.center_y() as f32, 4.0, dot_col);
-            }
+            let muted_col = if active { t.accent_text } else { t.text_muted };
             let baseline = widgets::baseline(row, FontId::Body);
-            canvas.draw_text(item.label(), row.x + 30, baseline, FontId::Body, text_col);
+            // Editorial numbering instead of coloured macOS-style dots.
+            if i != POWER_CANCEL_INDEX {
+                let mut num = TextBuf::<4>::new();
+                let _ = core::fmt::Write::write_fmt(&mut num, format_args!("{}", i + 1));
+                canvas.draw_text(num.as_str(), row.x + 12, baseline, FontId::Small, muted_col);
+            }
+            let label_x = if i == POWER_CANCEL_INDEX { row.x + 16 } else { row.x + 32 };
+            canvas.draw_text(item.label(), label_x, baseline, FontId::Body, text_col);
         }
     }
 
@@ -1284,11 +1356,12 @@ mod tests {
     fn theme_and_layout_toggle() {
         let info = SystemInfo::default();
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
-        assert_eq!(d.theme.mode, ThemeMode::Dark);
-        assert_eq!(d.handle_key(key(KeyCode::M, true), &info, 0), None);
         assert_eq!(d.theme.mode, ThemeMode::Light);
+        assert_eq!(d.theme.accent, Accent::Coral);
+        assert_eq!(d.handle_key(key(KeyCode::M, true), &info, 0), None);
+        assert_eq!(d.theme.mode, ThemeMode::Dark);
         // Toggling the mode must refresh the actual palette colors.
-        let expected = Theme::new(ThemeMode::Light, Accent::Blue);
+        let expected = Theme::new(ThemeMode::Dark, Accent::Coral);
         assert_eq!(d.theme.canvas, expected.canvas);
         assert_eq!(d.theme.surface, expected.surface);
         assert_eq!(d.theme.text, expected.text);
@@ -1317,7 +1390,7 @@ mod tests {
         assert_eq!(d.menu_cursor, 0);
         assert_eq!(d.handle_key(key(KeyCode::Down, false), &info, 0), None);
         assert_eq!(d.menu_cursor, 1);
-        for _ in 0..5 {
+        for _ in 0..6 {
             assert_eq!(d.handle_key(key(KeyCode::Down, false), &info, 0), None);
         }
         assert_eq!(d.menu_cursor, POWER_ITEM_INDEX);
@@ -1493,7 +1566,7 @@ mod tests {
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
         let _ = d.apply(Command::OpenApp(AppKind::Calculator), &info, 0);
         let win = &d.windows[0];
-        let view = win.state.view(win.content_rect(), &d.theme, &info, d.layout, 0);
+        let view = win.state.view(win.content_rect(), &d.theme, &info, d.layout, 0, &d.net);
         let seven = view
             .iter()
             .find_map(|w| match w {
@@ -1503,7 +1576,7 @@ mod tests {
             .expect("calculator 7 button");
         assert_eq!(click(&mut d, &info, seven.center_x(), seven.center_y()), None);
         let view = d.windows[0].state.view(
-            d.windows[0].content_rect(), &d.theme, &info, d.layout, 0,
+            d.windows[0].content_rect(), &d.theme, &info, d.layout, 0, &d.net,
         );
         assert!(view.iter().any(|w| matches!(
             w,
@@ -1526,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn traffic_lights_minimize_maximize_and_close() {
+    fn window_controls_minimize_maximize_and_close() {
         let info = SystemInfo::default();
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
         let _ = d.apply(Command::OpenApp(AppKind::Terminal), &info, 0);

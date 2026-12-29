@@ -5,6 +5,7 @@ use crate::gfx::font::FontId;
 use crate::gfx::theme::{Accent, Theme, ThemeMode};
 use crate::gfx::widgets::{ButtonStyle, Widget};
 use crate::input::{KeyCode, KeyEvent, Layout};
+use crate::net::NetStack;
 use crate::util::{format_bytes, TextBuf};
 use crate::wm::{AppContext, Command, SystemInfo};
 use alloc::string::ToString;
@@ -14,7 +15,7 @@ use alloc::vec::Vec;
 pub struct SettingsApp;
 
 const SHORTCUTS: [(&str, &str); 8] = [
-    ("Alt + F1…F4", "Ouvrir une application"),
+    ("Alt + F1…F5", "À propos, Terminal, Calcul, Réglages, Web"),
     ("Alt + Tab / Q", "Changer / fermer une fenêtre"),
     ("Alt + Flèches", "Déplacer la fenêtre"),
     ("Alt + M / L", "Thème / clavier"),
@@ -29,7 +30,7 @@ impl SettingsApp {
         Self
     }
 
-    pub fn view(&self, area: Rect, theme: &Theme, info: &SystemInfo, layout: Layout) -> Vec<Widget> {
+    pub fn view(&self, area: Rect, theme: &Theme, info: &SystemInfo, layout: Layout, net: &NetStack) -> Vec<Widget> {
         let mut out = Vec::new();
         let pad = 20;
         let x = area.x + pad;
@@ -85,8 +86,16 @@ impl SettingsApp {
         }
 
         let sys = format_bytes(info.memory_total, &mut TextBuf::<32>::new()).to_string();
+        let net_status = net.status();
+        let net_label = match net_status.phase {
+            crate::net::NetPhase::Online => {
+                let mut ip = TextBuf::<20>::new();
+                alloc::format!("en ligne {}", net_status.ip.format(&mut ip))
+            }
+            other => other.label().to_ascii_lowercase(),
+        };
         out.push(Widget::Label {
-            text: alloc::format!("{} {} · {} · {}", info.version, info.firmware, sys, info.cpu),
+            text: alloc::format!("{} {} · {} · réseau {}", info.version, info.firmware, sys, net_label),
             rect: Rect::new(x, area.bottom() - 52, w, 18),
             font: FontId::Tiny,
             muted: true,
@@ -133,7 +142,7 @@ mod tests {
         let theme = Theme::default();
         let r = AppKind::Settings.default_rect(1280, 720);
         let area = crate::gfx::canvas::Rect::new(r.x + 1, r.y + crate::wm::TITLE_H, r.w - 2, r.h - crate::wm::TITLE_H - 1);
-        let view = SettingsApp::new().view(area, &theme, &info, Layout::Azerty);
+        let view = SettingsApp::new().view(area, &theme, &info, Layout::Azerty, &NetStack::new());
         let mut row_bottom = 0;
         let mut footer_top = i32::MAX;
         for w in &view {

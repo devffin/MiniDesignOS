@@ -19,6 +19,11 @@ pub fn run() -> usize {
     assert!(FontId::Hero.set().glyph('A').is_some());
     checks += 1;
 
+    // 1b. CPUID brand string must be clean printable ASCII (RBX clobber guard).
+    let brand = crate::arch::cpu::cpu_brand();
+    assert!(!brand.is_empty() && brand.bytes().all(|b| (0x20..0x7f).contains(&b)));
+    checks += 1;
+
     // 2. Fixed-point calculator & expression evaluator.
     assert_eq!(eval_expr("2 + 3 * 4").as_deref(), Some("14"));
     assert_eq!(eval_expr("10 / 4").as_deref(), Some("2.5"));

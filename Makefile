@@ -8,7 +8,10 @@ LIMINE_BIN := $(LIMINE_DIR)/limine-binary
 LIMINE_TOOL := $(LIMINE_BIN)/limine
 ISO_DIR ?= iso
 ISO_NAME ?= MiniDesignOS.iso
+SELFTEST_ISO_NAME ?= MiniDesignOS-selftest.iso
 KERNEL_ELF := target/x86_64-unknown-none/release/kernel
+QEMU_DISPLAY ?= gtk
+QEMU_MEM ?= 512M
 
 ifeq ($(OS),Windows_NT)
   PY := python
@@ -22,7 +25,7 @@ endif
 VERSION := $(shell $(PY) -c "print(open('VERSION').read().strip())")
 HOST_TARGET := $(shell $(PY) -c "import subprocess,re; o=subprocess.check_output(['rustc','-vV'],text=True); print(re.search(r'(?m)^host: (.+)$$',o).group(1).strip())")
 
-.PHONY: all kernel limine iso test qemu clean selftest
+.PHONY: all kernel limine iso selftest-iso test qemu clean
 
 all: kernel iso
 
@@ -47,17 +50,25 @@ else
 endif
 	@echo Created $(ISO_NAME)
 
+selftest-iso: kernel limine
+ifeq ($(OS),Windows_NT)
+	$(WSL) env EXTRA_CMDLINE=selftest bash ./tools/make-iso.sh "$(ISO_DIR)" "$(SELFTEST_ISO_NAME)" "$(LIMINE_BIN)" "$(KERNEL_ELF)"
+else
+	EXTRA_CMDLINE=selftest ./tools/make-iso.sh "$(ISO_DIR)" "$(SELFTEST_ISO_NAME)" "$(LIMINE_BIN)" "$(KERNEL_ELF)"
+endif
+	@echo Created $(SELFTEST_ISO_NAME)
+
 test:
 	cargo test --target "$(HOST_TARGET)"
 
 qemu: iso
-	$(QEMU) -cdrom "$(ISO_NAME)" -m 512M -display sdl -serial stdio -no-reboot
+	$(QEMU) -cdrom "$(ISO_NAME)" -m $(QEMU_MEM) -machine q35 -display $(QEMU_DISPLAY) -serial stdio -no-reboot
 
 clean:
 	cargo clean
 ifeq ($(OS),Windows_NT)
-	-$(WSL) rm -rf "$(ISO_DIR)" "$(ISO_NAME)"
+	-$(WSL) rm -rf "$(ISO_DIR)" "$(ISO_NAME)" "$(SELFTEST_ISO_NAME)"
 	-if exist .rustv del /q .rustv
 else
-	rm -rf "$(ISO_DIR)" "$(ISO_NAME)"
+	rm -rf "$(ISO_DIR)" "$(ISO_NAME)" "$(SELFTEST_ISO_NAME)"
 endif

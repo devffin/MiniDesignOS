@@ -6,4 +6,6 @@
 *.iso
 *.ppm
 *.png
+*.log
+/iso_test/
 .DS_Store

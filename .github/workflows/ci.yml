@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, dev, beta, agent ]
   pull_request:
 
 permissions:
@@ -31,7 +31,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xorriso qemu-system-x86 mtools make python3
+          sudo apt-get install -y xorriso qemu-system-x86 mtools make python3 curl xz-utils
 
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
@@ -42,33 +42,46 @@ jobs:
       - name: Build bootable ISO
         run: make iso
 
+      - name: Build self-test ISO
+        run: make selftest-iso
+
       - name: Run kernel self-test in QEMU (headless)
         shell: bash
         run: |
           set -euo pipefail
           : > serial.log
+          set +e
           timeout 90s qemu-system-x86_64 \
-            -cdrom MiniDesignOS.iso \
+            -cdrom MiniDesignOS-selftest.iso \
             -m 256M \
             -machine q35 \
             -no-reboot \
             -display none \
             -serial file:serial.log \
-            -device isa-debug-exit,iobase=0xf4,iosize=0x01 || true
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          code=$?
+          set -e
+          echo "QEMU exit code: $code (expected 1 from isa-debug-exit)"
           echo "---- serial.log ----"
           cat serial.log
           echo "--------------------"
-          grep -q "MINIDESIGNOS_BOOT" serial.log
-          grep -q "MINIDESIGNOS_SELFTEST_OK" serial.log
-          grep -q "MINIDESIGNOS_UI_READY" serial.log
-          grep -q "MINIDESIGNOS_READY" serial.log
-          grep -q "MINIDESIGNOS_SELFTEST_DONE" serial.log
+          test "$code" -eq 1
+          for marker in \
+            MINIDESIGNOS_BOOT \
+            MINIDESIGNOS_SELFTEST_OK \
+            MINIDESIGNOS_UI_READY \
+            MINIDESIGNOS_READY \
+            MINIDESIGNOS_SELFTEST_DONE; do
+            grep -q "$marker" serial.log
+          done
 
-      - name: Upload ISO artifact
+      - name: Upload ISO artifacts
         uses: actions/upload-artifact@v4
         with:
           name: MiniDesignOS-iso-${{ github.sha }}
-          path: MiniDesignOS.iso
+          path: |
+            MiniDesignOS.iso
+            MiniDesignOS-selftest.iso
           if-no-files-found: error
           retention-days: 30
 

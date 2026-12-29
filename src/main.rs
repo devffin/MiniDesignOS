@@ -79,6 +79,7 @@ pub extern "C" fn kernel_main() -> ! {
     mm::init();
     log("MINIDESIGNOS_HEAP_OK");
 
+    cpu::disable_apic();
     idt::init();
     pic::pit_init_100hz();
     log("MINIDESIGNOS_IDT_OK");
@@ -155,8 +156,14 @@ pub extern "C" fn kernel_main() -> ! {
             last_drawn_tick = ticks;
             info.memory_used = mm::used() as u64;
 
-            desktop.render(&mut canvas, &info, ticks);
-            if !boot.finished(ticks) {
+            if boot.finished(ticks) {
+                desktop.render(&mut canvas, &info, ticks);
+            } else {
+                // While the boot screen is fully opaque, skip rendering the
+                // desktop underneath (saves a lot of work, especially in TCG).
+                if boot.fade(ticks) > 0 {
+                    desktop.render(&mut canvas, &info, ticks);
+                }
                 boot.render(&mut canvas, ticks, &desktop.theme, VERSION);
             }
             canvas.flush_to(pixels, width, stride);

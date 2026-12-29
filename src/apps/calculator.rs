@@ -340,7 +340,8 @@ impl CalculatorApp {
 
         let grid_top = area.y + 104;
         let gap = 8;
-        let row_h = ((area.bottom() - grid_top - 20) / 5).max(36);
+        // Five rows plus four gaps and a 16px bottom margin must fit in `area`.
+        let row_h = ((area.bottom() - grid_top - 16 - 4 * gap) / 5).max(36);
         let cell_w = (w - 3 * gap) / 4;
         for (idx, &label) in KEYS.iter().enumerate() {
             let row = idx / 4;

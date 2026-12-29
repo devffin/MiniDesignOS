@@ -5,7 +5,7 @@
 
 use crate::apps::{AppKind, AppState};
 use crate::gfx::canvas::{Canvas, Rect};
-use crate::gfx::font::FontId;
+use crate::gfx::font::{self, FontId};
 use crate::gfx::theme::{Accent, Theme, ThemeMode};
 use crate::gfx::widgets::{self, ButtonStyle, Widget};
 use crate::input::{KeyCode, KeyEvent, Layout};
@@ -97,9 +97,9 @@ impl MenuItem {
     const fn label(self) -> &'static str {
         match self {
             Self::App(k) => k.short_title(),
-            Self::ToggleTheme => "Basculer le thÃ¨me",
+            Self::ToggleTheme => "Basculer le thème",
             Self::ToggleLayout => "Disposition du clavier",
-            Self::Shutdown => "Ã‰teindre le systÃ¨me",
+            Self::Shutdown => "Éteindre le système",
         }
     }
 }
@@ -176,8 +176,11 @@ impl Desktop {
                 }
             }
             Command::ToggleTheme => {
-                self.theme.mode = self.theme.mode.toggle();
-                (self.log)(match self.theme.mode {
+                let mode = self.theme.mode.toggle();
+                // Rebuild all palette colors for the new mode while keeping
+                // the currently selected accent.
+                self.theme = Theme::new(mode, self.theme.accent);
+                (self.log)(match mode {
                     ThemeMode::Dark => "MINIDESIGNOS_THEME_DARK",
                     ThemeMode::Light => "MINIDESIGNOS_THEME_LIGHT",
                 });
@@ -387,14 +390,28 @@ impl Desktop {
         canvas.draw_text("Applications", 165, widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Body), FontId::Body, if self.menu_open { t.accent_color } else { t.text_muted });
         canvas.draw_text("Alt + Espace", 275, widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Tiny), FontId::Tiny, t.text_muted);
 
+        // Right-aligned status cluster, laid out from measured text widths so
+        // nothing overlaps regardless of label length.
+        let baseline_body = widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Body);
+        let baseline_small = widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Small);
+
+        let mode_label = t.mode.label();
+        let mode_x = self.screen_w - 16 - font::text_width(mode_label, FontId::Body);
+        canvas.draw_text(mode_label, mode_x, baseline_body, FontId::Body, t.text_muted);
+
+        let dot_x = mode_x - 12;
+        canvas.fill_circle(dot_x as f32, MENU_H as f32 / 2.0, 4.0, t.accent_color);
+
+        let layout_label = self.layout.label();
+        let layout_x = dot_x - 14 - font::text_width(layout_label, FontId::Small);
+        canvas.draw_text(layout_label, layout_x, baseline_small, FontId::Small, t.text_muted);
+
         let mut buf = TextBuf::<32>::new();
         let uptime = format_uptime(ticks.saturating_sub(info.boot_ticks), &mut buf);
-        canvas.draw_text_right("â†‘", self.screen_w - 138, widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Body), FontId::Body, t.text_muted);
-        canvas.draw_text(uptime, self.screen_w - 128, widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Body), FontId::Body, t.text);
-        canvas.draw_text_right(self.layout.label(), self.screen_w - 92, widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Small), FontId::Small, t.text_muted);
-        canvas.fill_circle((self.screen_w - 56) as f32, MENU_H as f32 / 2.0, 4.0, t.accent_color);
-        canvas.draw_text_right(t.mode.label(), self.screen_w - 16, widgets::baseline(Rect::new(0, 0, 0, MENU_H), FontId::Body), FontId::Body, t.text_muted);
-        let _ = buf;
+        let up_x = layout_x - 18 - font::text_width(uptime, FontId::Body);
+        canvas.draw_text(uptime, up_x, baseline_body, FontId::Body, t.text);
+        let arrow_x = up_x - font::text_width("↑", FontId::Body) - 6;
+        canvas.draw_text("↑", arrow_x, baseline_body, FontId::Body, t.text_muted);
     }
 
     fn render_window(&self, canvas: &mut Canvas<'_>, win: &Window, focused: bool, info: &SystemInfo, ticks: u64) {
@@ -445,14 +462,15 @@ impl Desktop {
         let y = MENU_H + 6;
         let w = 262;
         let row_h = 32;
-        let h = MENU_ITEMS.len() as i32 * row_h + 18;
+        // 32px header + one row per item + 8px bottom padding.
+        let h = 32 + MENU_ITEMS.len() as i32 * row_h + 8;
         for (offset, alpha) in [(12, 12), (7, 26)] {
             canvas.fill_rounded_rect_alpha(x + offset, y + offset, w, h, 12, t.shadow, alpha);
         }
         canvas.fill_rounded_rect(x, y, w, h, 12, t.surface);
         canvas.stroke_rounded_rect(x, y, w, h, 12, 1.0, t.border);
 
-        canvas.draw_text("Menu systÃ¨me", x + 14, y + 16, FontId::Small, t.text_muted);
+        canvas.draw_text("Menu système", x + 14, y + 16, FontId::Small, t.text_muted);
         canvas.fill_rect_alpha(x + 12, y + 26, w - 24, 1, t.separator, 255);
 
         for (i, item) in MENU_ITEMS.iter().enumerate() {
@@ -521,6 +539,11 @@ mod tests {
         assert_eq!(d.theme.mode, ThemeMode::Dark);
         d.handle_key(key(KeyCode::M, true), &info, 0);
         assert_eq!(d.theme.mode, ThemeMode::Light);
+        // Toggling the mode must refresh the actual palette colors.
+        let expected = Theme::new(ThemeMode::Light, Accent::Blue);
+        assert_eq!(d.theme.canvas, expected.canvas);
+        assert_eq!(d.theme.surface, expected.surface);
+        assert_eq!(d.theme.text, expected.text);
         d.handle_key(key(KeyCode::L, true), &info, 0);
         assert_eq!(d.layout, Layout::Qwerty);
     }
@@ -535,7 +558,7 @@ mod tests {
         d.handle_key(key(KeyCode::Down, false), &info, 0);
         assert_eq!(d.menu_cursor, 1);
         for _ in 0..5 { d.handle_key(key(KeyCode::Down, false), &info, 0); }
-        assert_eq!(d.menu_cursor, 6); // Ã‰teindre
+        assert_eq!(d.menu_cursor, 6); // Éteindre
         assert!(!d.handle_key(key(KeyCode::Enter, false), &info, 0));
     }
 }

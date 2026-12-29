@@ -1,4 +1,4 @@
-﻿//! Portable PS/2 scancode set 1 decoder and keyboard layout mapping.
+//! Portable PS/2 scancode set 1 decoder and keyboard layout mapping.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
@@ -34,7 +34,7 @@ impl Layout {
 pub enum KeyCode {
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
     Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
-    Minus, Equal, BracketLeft, BracketRight, Backslash, Semicolon, Quote, Backquote,
+    Minus, Equal, BracketLeft, BracketRight, Backslash, IsoBackslash, Semicolon, Quote, Backquote,
     Comma, Dot, Slash,
     Enter, Escape, Backspace, Tab, Space,
     Up, Down, Left, Right, Home, End, PageUp, PageDown, Delete,
@@ -55,10 +55,10 @@ pub struct KeyEvent {
 
 impl KeyEvent {
     pub fn typed(self, layout: Layout) -> Option<char> {
-        if !self.pressed || self.ctrl || self.alt || self.altgr {
+        if !self.pressed || self.ctrl || self.alt {
             return None;
         }
-        char_for_key(self.key, self.shift, layout)
+        char_for_key(self.key, self.shift, self.altgr, layout)
     }
 }
 
@@ -162,7 +162,7 @@ impl DecoderState {
                 0x21 => KeyCode::F, 0x22 => KeyCode::G, 0x23 => KeyCode::H,
                 0x24 => KeyCode::J, 0x25 => KeyCode::K, 0x26 => KeyCode::L,
                 0x27 => KeyCode::Semicolon, 0x28 => KeyCode::Quote, 0x29 => KeyCode::Backquote,
-                0x2a => KeyCode::Shift, 0x2b => KeyCode::Backslash,
+                0x2a => KeyCode::Shift, 0x2b => KeyCode::Backslash, 0x56 => KeyCode::IsoBackslash,
                 0x2c => KeyCode::Z, 0x2d => KeyCode::X, 0x2e => KeyCode::C,
                 0x2f => KeyCode::V, 0x30 => KeyCode::B, 0x31 => KeyCode::N,
                 0x32 => KeyCode::M, 0x33 => KeyCode::Comma, 0x34 => KeyCode::Dot,
@@ -203,61 +203,123 @@ fn update_modifiers(
 }
 
 /// Map a physical key to a printable character for the chosen layout.
-pub fn char_for_key(key: KeyCode, shift: bool, layout: Layout) -> Option<char> {
-    let azerty = layout == Layout::Azerty;
+///
+/// The mappings follow the physical PC/AT scancode positions:
+/// - AZERTY (French AFNOR): unshifted symbols on the number row, digits on
+///   Shift, with AltGr symbols such as `@`, `#`, `[`, `]`, `{`, `}`.
+/// - QWERTY (US): standard US layout (AltGr is unused).
+pub fn char_for_key(key: KeyCode, shift: bool, altgr: bool, layout: Layout) -> Option<char> {
     let upper = shift;
     let letter = |lower: char, upper_char: char| if upper { upper_char } else { lower };
 
-    Some(match key {
-        KeyCode::A => if azerty { letter('q', 'Q') } else { letter('a', 'A') },
-        KeyCode::B => letter('b', 'B'),
-        KeyCode::C => letter('c', 'C'),
-        KeyCode::D => letter('d', 'D'),
-        KeyCode::E => letter('e', 'E'),
-        KeyCode::F => letter('f', 'F'),
-        KeyCode::G => letter('g', 'G'),
-        KeyCode::H => letter('h', 'H'),
-        KeyCode::I => letter('i', 'I'),
-        KeyCode::J => letter('j', 'J'),
-        KeyCode::K => letter('k', 'K'),
-        KeyCode::L => letter('l', 'L'),
-        KeyCode::M => if azerty { if shift { '?' } else { ',' } } else { letter('m', 'M') },
-        KeyCode::N => letter('n', 'N'),
-        KeyCode::O => letter('o', 'O'),
-        KeyCode::P => letter('p', 'P'),
-        KeyCode::Q => if azerty { letter('a', 'A') } else { letter('q', 'Q') },
-        KeyCode::R => letter('r', 'R'),
-        KeyCode::S => letter('s', 'S'),
-        KeyCode::T => letter('t', 'T'),
-        KeyCode::U => letter('u', 'U'),
-        KeyCode::V => letter('v', 'V'),
-        KeyCode::W => if azerty { letter('z', 'Z') } else { letter('w', 'W') },
-        KeyCode::X => letter('x', 'X'),
-        KeyCode::Y => letter('y', 'Y'),
-        KeyCode::Z => if azerty { letter('w', 'W') } else { letter('z', 'Z') },
-        KeyCode::Num0 => if shift { ')' } else { '0' },
-        KeyCode::Num1 => if shift { '!' } else { '1' },
-        KeyCode::Num2 => if shift { '@' } else { '2' },
-        KeyCode::Num3 => if shift { '#' } else { '3' },
-        KeyCode::Num4 => if shift { '$' } else { '4' },
-        KeyCode::Num5 => if shift { '%' } else { '5' },
-        KeyCode::Num6 => if shift { '^' } else { '6' },
-        KeyCode::Num7 => if shift { '&' } else { '7' },
-        KeyCode::Num8 => if shift { '*' } else { '8' },
-        KeyCode::Num9 => if shift { '(' } else { '9' },
-        KeyCode::Minus => if shift { '_' } else { '-' },
-        KeyCode::Equal => if shift { '+' } else { '=' },
-        KeyCode::BracketLeft => if azerty { if shift { '?' } else { '?' } } else if shift { '{' } else { '[' },
-        KeyCode::BracketRight => if azerty { if shift { '?' } else { '?' } } else if shift { '}' } else { ']' },
-        KeyCode::Backslash => if azerty { if shift { '?' } else { '?' } } else if shift { '|' } else { '\\' },
-        KeyCode::Semicolon => if azerty { letter('m', 'M') } else if shift { ':' } else { ';' },
-        KeyCode::Quote => if azerty { if shift { '%' } else { '?' } } else if shift { '"' } else { '\'' },
-        KeyCode::Backquote => if shift { '~' } else { '`' },
-        KeyCode::Comma => if azerty { if shift { '.' } else { ';' } } else if shift { '<' } else { ',' },
-        KeyCode::Dot => if azerty { if shift { '/' } else { ':' } } else if shift { '>' } else { '.' },
-        KeyCode::Slash => if azerty { if shift { '!' } else { '!' } } else if shift { '?' } else { '/' },
-        KeyCode::Space => ' ',
-        _ => return None,
+    Some(match layout {
+        Layout::Azerty => match key {
+            KeyCode::A => letter('q', 'Q'),
+            KeyCode::B => letter('b', 'B'),
+            KeyCode::C => letter('c', 'C'),
+            KeyCode::D => letter('d', 'D'),
+            KeyCode::E => if altgr { '€' } else { letter('e', 'E') },
+            KeyCode::F => letter('f', 'F'),
+            KeyCode::G => letter('g', 'G'),
+            KeyCode::H => letter('h', 'H'),
+            KeyCode::I => letter('i', 'I'),
+            KeyCode::J => letter('j', 'J'),
+            KeyCode::K => letter('k', 'K'),
+            KeyCode::L => letter('l', 'L'),
+            // Physical US "M" key: , / ? on AZERTY.
+            KeyCode::M => if altgr { return None } else if upper { '?' } else { ',' },
+            KeyCode::N => letter('n', 'N'),
+            KeyCode::O => letter('o', 'O'),
+            KeyCode::P => letter('p', 'P'),
+            KeyCode::Q => letter('a', 'A'),
+            KeyCode::R => letter('r', 'R'),
+            KeyCode::S => letter('s', 'S'),
+            KeyCode::T => letter('t', 'T'),
+            KeyCode::U => letter('u', 'U'),
+            KeyCode::V => letter('v', 'V'),
+            KeyCode::W => letter('z', 'Z'),
+            KeyCode::X => letter('x', 'X'),
+            KeyCode::Y => letter('y', 'Y'),
+            KeyCode::Z => letter('w', 'W'),
+            // Number row.
+            KeyCode::Backquote => if altgr { '¬' } else if upper { '~' } else { '²' },
+            KeyCode::Num1 => if altgr { return None } else if upper { '1' } else { '&' },
+            KeyCode::Num2 => if altgr { '~' } else if upper { '2' } else { 'é' },
+            KeyCode::Num3 => if altgr { '#' } else if upper { '3' } else { '"' },
+            KeyCode::Num4 => if altgr { '{' } else if upper { '4' } else { '\'' },
+            KeyCode::Num5 => if altgr { '[' } else if upper { '5' } else { '(' },
+            KeyCode::Num6 => if altgr { '|' } else if upper { '6' } else { '-' },
+            KeyCode::Num7 => if altgr { '`' } else if upper { '7' } else { 'è' },
+            KeyCode::Num8 => if altgr { '\\' } else if upper { '8' } else { '_' },
+            KeyCode::Num9 => if altgr { '^' } else if upper { '9' } else { 'ç' },
+            KeyCode::Num0 => if altgr { '@' } else if upper { '0' } else { 'à' },
+            KeyCode::Minus => if altgr { ']' } else if upper { '°' } else { ')' },
+            KeyCode::Equal => if altgr { '}' } else if upper { '+' } else { '=' },
+            // Punctuation and symbol keys.
+            KeyCode::BracketLeft => if altgr { return None } else if upper { '¨' } else { '^' },
+            KeyCode::BracketRight => if altgr { '¤' } else if upper { '£' } else { '$' },
+            KeyCode::Semicolon => letter('m', 'M'),
+            KeyCode::Quote => if altgr { return None } else if upper { '%' } else { 'ù' },
+            KeyCode::Backslash => if altgr { '`' } else if upper { 'µ' } else { '*' },
+            KeyCode::IsoBackslash => if altgr { '|' } else if upper { '>' } else { '<' },
+            KeyCode::Comma => if altgr { return None } else if upper { '.' } else { ';' },
+            KeyCode::Dot => if altgr { '·' } else if upper { '/' } else { ':' },
+            KeyCode::Slash => if altgr { return None } else if upper { '§' } else { '!' },
+            KeyCode::Space => ' ',
+            _ => return None,
+        },
+        Layout::Qwerty => match key {
+            KeyCode::A => letter('a', 'A'),
+            KeyCode::B => letter('b', 'B'),
+            KeyCode::C => letter('c', 'C'),
+            KeyCode::D => letter('d', 'D'),
+            KeyCode::E => letter('e', 'E'),
+            KeyCode::F => letter('f', 'F'),
+            KeyCode::G => letter('g', 'G'),
+            KeyCode::H => letter('h', 'H'),
+            KeyCode::I => letter('i', 'I'),
+            KeyCode::J => letter('j', 'J'),
+            KeyCode::K => letter('k', 'K'),
+            KeyCode::L => letter('l', 'L'),
+            KeyCode::M => letter('m', 'M'),
+            KeyCode::N => letter('n', 'N'),
+            KeyCode::O => letter('o', 'O'),
+            KeyCode::P => letter('p', 'P'),
+            KeyCode::Q => letter('q', 'Q'),
+            KeyCode::R => letter('r', 'R'),
+            KeyCode::S => letter('s', 'S'),
+            KeyCode::T => letter('t', 'T'),
+            KeyCode::U => letter('u', 'U'),
+            KeyCode::V => letter('v', 'V'),
+            KeyCode::W => letter('w', 'W'),
+            KeyCode::X => letter('x', 'X'),
+            KeyCode::Y => letter('y', 'Y'),
+            KeyCode::Z => letter('z', 'Z'),
+            KeyCode::Num0 => if shift { ')' } else { '0' },
+            KeyCode::Num1 => if shift { '!' } else { '1' },
+            KeyCode::Num2 => if shift { '@' } else { '2' },
+            KeyCode::Num3 => if shift { '#' } else { '3' },
+            KeyCode::Num4 => if shift { '$' } else { '4' },
+            KeyCode::Num5 => if shift { '%' } else { '5' },
+            KeyCode::Num6 => if shift { '^' } else { '6' },
+            KeyCode::Num7 => if shift { '&' } else { '7' },
+            KeyCode::Num8 => if shift { '*' } else { '8' },
+            KeyCode::Num9 => if shift { '(' } else { '9' },
+            KeyCode::Minus => if shift { '_' } else { '-' },
+            KeyCode::Equal => if shift { '+' } else { '=' },
+            KeyCode::BracketLeft => if shift { '{' } else { '[' },
+            KeyCode::BracketRight => if shift { '}' } else { ']' },
+            KeyCode::Backslash => if shift { '|' } else { '\\' },
+            KeyCode::IsoBackslash => if shift { '|' } else { '\\' },
+            KeyCode::Semicolon => if shift { ':' } else { ';' },
+            KeyCode::Quote => if shift { '"' } else { '\'' },
+            KeyCode::Backquote => if shift { '~' } else { '`' },
+            KeyCode::Comma => if shift { '<' } else { ',' },
+            KeyCode::Dot => if shift { '>' } else { '.' },
+            KeyCode::Slash => if shift { '?' } else { '/' },
+            KeyCode::Space => ' ',
+            _ => return None,
+        },
     })
 }
 
@@ -276,6 +338,27 @@ mod tests {
         assert_eq!(press(&mut st, 0x1e, Layout::Azerty).typed(Layout::Azerty), Some('q'));
         assert_eq!(press(&mut st, 0x2c, Layout::Azerty).typed(Layout::Azerty), Some('w'));
         assert_eq!(press(&mut st, 0x11, Layout::Qwerty).typed(Layout::Qwerty), Some('w'));
+    }
+
+    #[test]
+    fn azerty_digits_symbols_and_altgr() {
+        // Number row: unshifted symbols, Shift-digits, AltGr symbols.
+        assert_eq!(char_for_key(KeyCode::Num1, false, false, Layout::Azerty), Some('&'));
+        assert_eq!(char_for_key(KeyCode::Num1, true, false, Layout::Azerty), Some('1'));
+        assert_eq!(char_for_key(KeyCode::Num7, true, false, Layout::Azerty), Some('7'));
+        assert_eq!(char_for_key(KeyCode::Num0, false, true, Layout::Azerty), Some('@'));
+        assert_eq!(char_for_key(KeyCode::E, false, true, Layout::Azerty), Some('€'));
+        assert_eq!(char_for_key(KeyCode::E, true, false, Layout::Azerty), Some('E'));
+        // US QWERTY keeps digits unshifted and ignores AltGr symbols.
+        assert_eq!(char_for_key(KeyCode::Num1, false, false, Layout::Qwerty), Some('1'));
+        assert_eq!(char_for_key(KeyCode::E, false, true, Layout::Qwerty), Some('e'));
+        // AltGr modifier from the extended right-Alt key is delivered to typed().
+        let mut st = DecoderState::default();
+        assert!(st.decode(0xe0, Layout::Azerty).is_none());
+        assert_eq!(press(&mut st, 0x38, Layout::Azerty).key, KeyCode::AltGr);
+        let at = press(&mut st, 0x0b, Layout::Azerty);
+        assert!(at.altgr);
+        assert_eq!(at.typed(Layout::Azerty), Some('@'));
     }
 
     #[test]

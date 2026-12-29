@@ -14,8 +14,8 @@ pub static TICKS: AtomicU64 = AtomicU64::new(0);
 struct IdtEntry {
     offset_low: u16,
     selector: u16,
-    flags: u8,
     ist: u8,
+    flags: u8,
     offset_mid: u16,
     offset_high: u32,
     reserved: u32,
@@ -30,8 +30,8 @@ struct Idtr {
 static mut IDT: [IdtEntry; 256] = [IdtEntry {
     offset_low: 0,
     selector: 0,
-    flags: 0,
     ist: 0,
+    flags: 0,
     offset_mid: 0,
     offset_high: 0,
     reserved: 0,
@@ -302,8 +302,8 @@ pub fn init() {
             IDT[i] = IdtEntry {
                 offset_low: addr as u16,
                 selector: 0x28, // Limine 64-bit code descriptor
-                flags: 0x8e,    // present, DPL 0, 64-bit interrupt gate
                 ist: 0,
+                flags: 0x8e,    // present, DPL 0, 64-bit interrupt gate
                 offset_mid: (addr >> 16) as u16,
                 offset_high: (addr >> 32) as u32,
                 reserved: 0,

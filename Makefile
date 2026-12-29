@@ -35,7 +35,7 @@ $(LIMINE_TOOL):
 ifeq ($(OS),Windows_NT)
 	$(WSL) bash ./tools/fetch-limine.sh $(LIMINE_VERSION) $(LIMINE_DIR)
 else
-	./tools/fetch-limine.sh $(LIMINE_VERSION) $(LIMINE_DIR)
+	bash ./tools/fetch-limine.sh $(LIMINE_VERSION) $(LIMINE_DIR)
 endif
 
 kernel:
@@ -46,7 +46,7 @@ iso: kernel limine
 ifeq ($(OS),Windows_NT)
 	$(WSL) bash ./tools/make-iso.sh "$(ISO_DIR)" "$(ISO_NAME)" "$(LIMINE_BIN)" "$(KERNEL_ELF)"
 else
-	./tools/make-iso.sh "$(ISO_DIR)" "$(ISO_NAME)" "$(LIMINE_BIN)" "$(KERNEL_ELF)"
+	bash ./tools/make-iso.sh "$(ISO_DIR)" "$(ISO_NAME)" "$(LIMINE_BIN)" "$(KERNEL_ELF)"
 endif
 	@echo Created $(ISO_NAME)
 
@@ -54,7 +54,7 @@ selftest-iso: kernel limine
 ifeq ($(OS),Windows_NT)
 	$(WSL) env EXTRA_CMDLINE=selftest bash ./tools/make-iso.sh "$(ISO_DIR)" "$(SELFTEST_ISO_NAME)" "$(LIMINE_BIN)" "$(KERNEL_ELF)"
 else
-	EXTRA_CMDLINE=selftest ./tools/make-iso.sh "$(ISO_DIR)" "$(SELFTEST_ISO_NAME)" "$(LIMINE_BIN)" "$(KERNEL_ELF)"
+	EXTRA_CMDLINE=selftest bash ./tools/make-iso.sh "$(ISO_DIR)" "$(SELFTEST_ISO_NAME)" "$(LIMINE_BIN)" "$(KERNEL_ELF)"
 endif
 	@echo Created $(SELFTEST_ISO_NAME)
 

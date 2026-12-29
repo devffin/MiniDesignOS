@@ -1,4 +1,4 @@
-//! Keyboard-driven calculator using exact integer fixed-point arithmetic.
+//! Fixed-point calculator using exact integer arithmetic (keyboard + mouse).
 //!
 //! No FPU dependency in the calculator path: values are scaled by 10_000.
 

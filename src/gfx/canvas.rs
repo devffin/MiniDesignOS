@@ -231,7 +231,7 @@ impl<'a> Canvas<'a> {
                 let dist = if dx > 0.0 || dy > 0.0 {
                     let ox = dx.max(0.0);
                     let oy = dy.max(0.0);
-                    sqrtf(ox * ox + oy * oy) + dx.min(dy).max(0.0) - r
+                    sqrtf(ox * ox + oy * oy) + dx.max(dy).min(0.0) - r
                 } else {
                     dx.max(dy) - r
                 };
@@ -273,7 +273,7 @@ impl<'a> Canvas<'a> {
             for px in x0..x1 {
                 let dx = ((px as f32 + 0.5) - cx).abs() - half_w;
                 let dist = if dx > 0.0 || dy > 0.0 {
-                    sqrtf(dx.max(0.0)*dx.max(0.0) + dy.max(0.0)*dy.max(0.0)) + dx.min(dy).max(0.0) - r
+                    sqrtf(dx.max(0.0)*dx.max(0.0) + dy.max(0.0)*dy.max(0.0)) + dx.max(dy).min(0.0) - r
                 } else {
                     dx.max(dy) - r
                 };
@@ -391,7 +391,7 @@ impl<'a> Canvas<'a> {
             for px in x0..x1 {
                 let dx = ((px as f32 + 0.5) - cx).abs() - half_w;
                 let dist = if dx > 0.0 || dy > 0.0 {
-                    sqrtf(dx.max(0.0)*dx.max(0.0) + dy.max(0.0)*dy.max(0.0)) + dx.min(dy).max(0.0) - r
+                    sqrtf(dx.max(0.0)*dx.max(0.0) + dy.max(0.0)*dy.max(0.0)) + dx.max(dy).min(0.0) - r
                 } else {
                     dx.max(dy) - r
                 };
@@ -521,5 +521,28 @@ mod tests {
         c.fill_rect(0, 0, 16, 16, Rgb::hex(0x00ff00));
         assert_eq!(c.pixels[0], 0);
         assert_eq!(c.pixels[5 * 16 + 5], 0x0000ff00);
+    }
+
+    #[test]
+    fn rounded_rect_has_true_circular_corners() {
+        let buf: &'static mut [u32] = Box::leak(vec![0u32; 32 * 32].into_boxed_slice());
+        let mut c = Canvas::new(buf, 32, 32, 32, 16, 8, 0);
+        c.fill_rounded_rect(0, 0, 32, 32, 12, Rgb::hex(0xffffff));
+        // The corner tip stays transparent; points along the 12px arc are filled.
+        assert_eq!(c.pixels[0], 0);
+        assert_eq!(c.pixels[1 * 32 + 1], 0);
+        assert_ne!(c.pixels[0 * 32 + 9], 0, "top edge near corner must follow the arc");
+        assert_ne!(c.pixels[3 * 32 + 3], 0, "corner arc must be rounded, not chamfered");
+    }
+
+    #[test]
+    fn rounded_stroke_follows_the_arc() {
+        let buf: &'static mut [u32] = Box::leak(vec![0u32; 32 * 32].into_boxed_slice());
+        let mut c = Canvas::new(buf, 32, 32, 32, 16, 8, 0);
+        c.stroke_rounded_rect(2, 2, 28, 28, 10, 1.0, Rgb::hex(0xffffff));
+        // Top edge is stroked, exact corner is empty, the arc point is stroked.
+        assert_ne!(c.pixels[2 * 32 + 16], 0);
+        assert_eq!(c.pixels[2 * 32 + 2], 0);
+        assert_ne!(c.pixels[5 * 32 + 5], 0, "stroke must round the corner");
     }
 }

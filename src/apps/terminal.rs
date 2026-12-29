@@ -26,7 +26,10 @@ pub struct TerminalApp {
 impl TerminalApp {
     pub fn new() -> Self {
         let mut lines = Vec::new();
-        lines.push("MiniDesignOS Terminal 0.1.0.0 — noyau Rust maison".to_string());
+        lines.push(alloc::format!(
+            "MiniDesignOS Terminal {} — noyau Rust maison",
+            crate::version()
+        ));
         lines.push("Tapez « aide » pour la liste des commandes.".to_string());
         Self {
             input: String::new(),

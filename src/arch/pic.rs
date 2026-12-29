@@ -17,9 +17,10 @@ pub fn init() {
         outb(SLAVE_DATA, 0x02);
         outb(MASTER_DATA, 0x01); // ICW4: 8086 mode
         outb(SLAVE_DATA, 0x01);
-        // Unmask IRQ0 (PIT) and IRQ1 (PS/2 keyboard) only.
-        outb(MASTER_DATA, 0xfc);
-        outb(SLAVE_DATA, 0xff);
+        // Unmask IRQ0 (PIT), IRQ1 (PS/2 keyboard) and IRQ2 (cascade to slave).
+        // IRQ12 (auxiliary PS/2 mouse) is slave IRQ4 and must also be unmasked.
+        outb(MASTER_DATA, 0xf8);
+        outb(SLAVE_DATA, 0xef);
     }
 }
 

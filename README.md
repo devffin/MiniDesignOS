@@ -1,15 +1,16 @@
 # MiniDesignOS
 
-> Current version: **0.1.0.0** (pre-1.0, unstable base)
+> Current version: **0.2.0.0** (pre-1.0, unstable base)
 
 MiniDesignOS is a tiny, design-first **x86_64 operating system** with a homemade Rust kernel.  
 Temporary project name: **MiniDesignOS**.
 
-The current base focuses on a premium minimal boot experience and a small keyboard-driven desktop:
+The current base focuses on a premium minimal boot experience and a small desktop driven by keyboard and mouse:
 
 - Homemade `no_std` Rust kernel (Limine boot protocol, BIOS/UEFI bootable ISO)
 - Premium boot screen (flat gradient, geometric emblem, Inter wordmark, progress bar, smooth fade-in)
-- Simple window manager (no wallpaper, no mouse)
+- PS/2 mouse support: on-screen pointer, clickable launcher and controls, draggable windows
+- Simple window manager (no wallpaper) with truly rounded window corners and clickable traffic lights (close, minimize, maximize/restore)
 - Menu bar + keyboard shortcuts
 - Switchable look: **dark/light** theme + accent color
 - Built-in apps (French UI): **À propos**, **Terminal**, **Calculateur**, **Paramètres**
@@ -22,8 +23,17 @@ The current base focuses on a premium minimal boot experience and a small keyboa
 ## Screens / UX (textual)
 
 - **Boot**: minimal premium screen, then fade into desktop.
-- **Desktop**: flat canvas (no wallpaper), top menu bar, rounded windows, traffic-light accents.
-- **Input**: keyboard only (no mouse).
+- **Desktop**: flat canvas (no wallpaper), top menu bar, smoothly rounded windows, traffic-light buttons.
+- **Input**: keyboard and PS/2 mouse (the cursor is drawn by the kernel compositor).
+
+## Mouse
+
+- Move the pointer with the PS/2 mouse (works in QEMU and on real PS/2 hardware).
+- Click **Applications** in the menu bar to open the system launcher; hover highlights rows and click opens the app.
+- Click a window to focus and raise it. Drag its titlebar to move it.
+- Use the titlebar lights: **red** closes, **yellow** minimizes, **green** maximizes/restores.
+- Click buttons and fields inside apps; button clicks behave exactly like `Enter` on the focused control.
+- Keyboard shortcuts remain fully available alongside the mouse.
 
 ## Keyboard shortcuts
 
@@ -57,11 +67,11 @@ On AZERTY, digits are typed with `Shift` + the number row; `AltGr` gives symbols
 │   ├── mm.rs            # small heap allocator
 │   ├── boot.rs          # premium boot screen
 │   ├── selftest.rs      # in-kernel sanity checks
-│   ├── arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/serial
+│   ├── arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/mouse/serial
 │   ├── gfx/             # framebuffer canvas, theme, widgets, baked font atlas
 │   ├── apps/            # built-in apps
-│   ├── input.rs         # PS/2 scancode decoder + AZERTY/QWERTY layouts
-│   └── wm.rs            # keyboard window manager/compositor
+│   ├── input.rs         # PS/2 keyboard + mouse decoders, AZERTY/QWERTY layouts
+│   └── wm.rs            # keyboard + mouse window manager/compositor
 ├── assets/fonts/        # Inter (OFL-1.1)
 ├── tools/               # Limine fetch, ISO builder, font bake script
 ├── limine.conf          # boot entries (normal + self-test)
@@ -102,6 +112,7 @@ Serial markers used by CI:
 - `MINIDESIGNOS_BOOT`
 - `MINIDESIGNOS_HEAP_OK`
 - `MINIDESIGNOS_IDT_OK`
+- `MINIDESIGNOS_MOUSE_OK` (or `MINIDESIGNOS_MOUSE_UNAVAILABLE` when no PS/2 mouse answers)
 - `MINIDESIGNOS_SELFTEST_OK`
 - `MINIDESIGNOS_UI_READY`
 - `MINIDESIGNOS_READY`
@@ -125,11 +136,13 @@ Versioning starts at **0.x.x.x** (no 1.0.0 until a stable release). PR flow: `ag
 
 ## Design notes
 
-- No wallpaper and no mouse by design (small, focused, deterministic).
+- No wallpaper by design (small, focused, deterministic).
 - The UI is rendered by a small software compositor into a back buffer, then flushed to the Limine framebuffer.
+- Window corners, launcher and controls use signed-distance rounded shapes, so outlines stay smooth at any radius.
+- Mouse input is handled through the 8042 auxiliary port (IRQ12), with ACK bytes consumed while interrupts are still disabled during boot.
 - The calculator uses fixed-point integer math (no floating-point formatting dependency in the kernel path).
 - The font is pre-baked at build-tool time (`tools/gen_font.py`) from Inter (SIL OFL 1.1), keeping runtime simple.
-- The kernel runs with the legacy 8259 PIC + PIT in uniprocessor mode and disables the local APIC so IRQ0/IRQ1 are delivered reliably under QEMU/TCG/WHPX.
+- The kernel runs with the legacy 8259 PIC + PIT in uniprocessor mode and disables the local APIC so IRQ0/IRQ1/IRQ12 are delivered reliably under QEMU/TCG/WHPX.
 
 ## Roadmap (next)
 

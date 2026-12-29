@@ -2,6 +2,7 @@
 
 use super::cpu;
 use super::keyboard;
+use super::mouse;
 use super::pic;
 use super::port::{inb, log};
 use core::arch::{asm, global_asm};
@@ -114,6 +115,23 @@ struct InterruptFrame {
     ss: u64,
 }
 
+/// Drain bytes from the shared 8042 output buffer, routing them by the
+/// status register's auxiliary bit (bit 5 = mouse, clear = keyboard).
+fn drain_ps2() {
+    for _ in 0..16 {
+        let status = unsafe { inb(0x64) };
+        if status & 0x01 == 0 {
+            break;
+        }
+        let data = unsafe { inb(0x60) };
+        if status & 0x20 != 0 {
+            mouse::push(data);
+        } else {
+            keyboard::push(data);
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn isr_handler(frame: &InterruptFrame) {
     let vec = frame.vector;
@@ -122,9 +140,11 @@ extern "C" fn isr_handler(frame: &InterruptFrame) {
             TICKS.fetch_add(1, Ordering::Relaxed);
             pic::eoi(vec);
         }
-        0x21 => {
-            let scancode = unsafe { inb(0x60) };
-            keyboard::push(scancode);
+        0x21 | 0x2C => {
+            // IRQ1 (keyboard) and IRQ12 (auxiliary mouse); either line can
+            // have data pending for the other device because the 8042 shares
+            // one output buffer.
+            drain_ps2();
             pic::eoi(vec);
         }
         0x27 | 0x2f => { // spurious IRQs
@@ -316,5 +336,6 @@ pub fn init() {
         asm!("lidt [{}]", in(reg) &idtr, options(nostack));
     }
     pic::init();
-    cpu::sti();
+    // Interrupts stay disabled here: callers bring up the PS/2 mouse (which
+    // expects to read ACK bytes itself) before enabling them with `cpu::sti()`.
 }

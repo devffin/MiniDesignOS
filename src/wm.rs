@@ -891,6 +891,23 @@ impl Desktop {
         if !content.contains(mx, my) {
             return None;
         }
+        // Give the app first refusal on content clicks (web page links).
+        let handled = {
+            let win = &mut self.windows[pos];
+            let mut ctx = AppContext {
+                theme: &mut self.theme,
+                layout: &mut self.layout,
+                info,
+                ticks,
+                focus_index: &mut win.focus_index,
+                net: &mut self.net,
+                log: self.log,
+            };
+            win.state.on_click(mx, my, &mut ctx)
+        };
+        if handled {
+            return None;
+        }
         // Build the current view to find the focusable widget under the pointer.
         let view = {
             let win = &self.windows[pos];

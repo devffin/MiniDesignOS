@@ -55,6 +55,8 @@ pub struct Page {
     /// Document title from `<title>` (may be empty).
     pub title: String,
     pub blocks: Vec<Block>,
+    /// Original HTML source for the styled renderer (None for plain text).
+    pub html: Option<String>,
     pub truncated: bool,
 }
 
@@ -332,6 +334,92 @@ pub fn resolve_location(base: &ParsedUrl, location: &str) -> Result<String, Stri
         None => "/",
     };
     Ok(alloc::format!("{}://{}{}{}", scheme, base.authority(), directory, loc))
+}
+
+/// Normalize `.` and `..` segments in a URL path (query string preserved).
+fn normalize_path(path: &str) -> String {
+    let (raw_path, query) = match path.find('?') {
+        Some(i) => (&path[..i], Some(&path[i + 1..])),
+        None => (path, None),
+    };
+    let trailing_slash = raw_path.ends_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in raw_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    let mut out = String::from("/");
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    if trailing_slash && !out.ends_with('/') && !segments.is_empty() {
+        out.push('/');
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
+/// Resolve an `<a href>` against the current page URL. Supports absolute URLs,
+/// network-path references, root-relative, relative, query-only and dot-segment
+/// paths. Non-HTTP schemes (`mailto:`, `javascript:`, ...) and same-page
+/// fragments return None so the browser ignores them.
+pub fn resolve_href(base: &ParsedUrl, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with('#') {
+        return None;
+    }
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return Some(href.to_string());
+    }
+    if let Some(rest) = href.strip_prefix("//") {
+        return Some(alloc::format!("{}://{}", base.scheme(), rest));
+    }
+    // Any other explicit scheme (mailto:, tel:, javascript:, data:, ...).
+    if let Some(colon) = href.find(':') {
+        let before = &href[..colon];
+        if !before.is_empty()
+            && !before.contains('/')
+            && !before.contains('?')
+            && !before.contains('#')
+            && before.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+    }
+    let target = href.split('#').next().unwrap_or(href);
+    if target.is_empty() {
+        return None;
+    }
+    let base_no_query = base.path.split('?').next().unwrap_or("/");
+    let combined = if target.starts_with('?') {
+        alloc::format!("{}{}", base_no_query, target)
+    } else if target.starts_with('/') {
+        target.to_string()
+    } else {
+        let dir = match base_no_query.rfind('/') {
+            Some(i) => &base_no_query[..=i],
+            None => "/",
+        };
+        alloc::format!("{}{}", dir, target)
+    };
+    let path = if combined.starts_with('/') {
+        normalize_path(&combined)
+    } else {
+        normalize_path(&alloc::format!("/{}", combined))
+    };
+    Some(alloc::format!("{}://{}{}", base.scheme(), base.authority(), path))
 }
 
 /// Decode a byte buffer to a string: UTF-8 when valid, Latin-1 fallback for
@@ -656,6 +744,7 @@ pub fn parse_html_document(html: &str) -> Page {
     }
     // Drop leading empty navigation/branding noise? Keep the page faithful.
     page.blocks = blocks;
+    page.html = Some(html.to_string());
     page
 }
 
@@ -843,6 +932,22 @@ mod tests {
     }
 
     #[test]
+    fn resolve_href_handles_relative_dot_segments_and_schemes() {
+        let base = parse_url("https://example.com/docs/guide/page.html?x=1").unwrap();
+        assert_eq!(resolve_href(&base, "other.html").unwrap(), "https://example.com/docs/guide/other.html");
+        assert_eq!(resolve_href(&base, "../index.html").unwrap(), "https://example.com/docs/index.html");
+        assert_eq!(resolve_href(&base, "./a/./b.html").unwrap(), "https://example.com/docs/guide/a/b.html");
+        assert_eq!(resolve_href(&base, "/root?q=1#frag").unwrap(), "https://example.com/root?q=1");
+        assert_eq!(resolve_href(&base, "?page=2").unwrap(), "https://example.com/docs/guide/page.html?page=2");
+        assert_eq!(resolve_href(&base, "//cdn.example.com/a.js").unwrap(), "https://cdn.example.com/a.js");
+        assert_eq!(resolve_href(&base, "http://plain.fr/x").unwrap(), "http://plain.fr/x");
+        assert_eq!(resolve_href(&base, "#section"), None);
+        assert_eq!(resolve_href(&base, "mailto:a@b.fr"), None);
+        assert_eq!(resolve_href(&base, "javascript:alert(1)"), None);
+        assert_eq!(resolve_href(&base, "  "), None);
+    }
+
+    #[test]
     fn html_reader_extracts_structure() {
         let html = r#"<!doctype html><html><head><title>Bonjour &amp; bienvenue</title>
             <style>body { color: red; }</style><script>alert('x')</script></head>
@@ -855,6 +960,7 @@ mod tests {
         assert!(page.blocks.iter().any(|b| b.kind == BlockKind::Bullet && b.text == "• Premier"));
         assert!(page.blocks.iter().any(|b| b.kind == BlockKind::Quote && b.text == "Citation"));
         assert!(!page.blocks.iter().any(|b| b.text.contains("color: red") || b.text.contains("alert")));
+        assert_eq!(page.html.as_deref(), Some(html));
     }
 
     #[test]
@@ -875,5 +981,6 @@ mod tests {
         let page = parse_page("Bonjour\nle monde\n\nDeuxième\n".as_bytes(), "text/plain", false);
         assert_eq!(page.blocks.len(), 2);
         assert_eq!(page.blocks[0].text, "Bonjour le monde");
+        assert!(page.html.is_none());
     }
 }

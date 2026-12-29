@@ -68,6 +68,24 @@ pub fn run() -> usize {
     let page = parse_html_document("<html><head><title>Test</title></head><body><h1>Titre</h1><p>Bonjour</p></body></html>");
     assert_eq!(page.title, "Test");
     assert!(page.blocks.len() >= 2);
+    assert!(page.html.is_some());
+    // HTML/CSS engine: parse, cascade, box layout and link hit regions.
+    let layout = minidesignos::web::render_document(
+        "<html><head><style>body{margin:0}.card{width:300px;margin:0 auto;padding:16px;background:#f0e0d0;border-radius:8px}</style></head><body><div class=\"card\"><h1>Titre</h1><p><a href=\"/suite\">Lien</a></p></div></body></html>",
+        800,
+        600,
+    );
+    assert!(layout.boxes.iter().any(|b| {
+        b.style.background == minidesignos::web::style::Rgba::rgb(0xf0, 0xe0, 0xd0)
+            && b.rect.w == 332
+            && b.rect.x == (800 - 332) / 2
+    }));
+    assert!(!layout.links.is_empty());
+    let link = layout.links[0].rect;
+    assert_eq!(
+        minidesignos::web::link_at(&layout, link.x + 2, link.y + 2),
+        Some("/suite")
+    );
     checks += 1;
 
     // 3c. TLS building blocks: SHA-256, X25519, AES-128-GCM and root store.

@@ -1,6 +1,7 @@
-//! Navigateur — a small web reader built on the kernel's portable network
+//! Navigateur — a small web browser built on the kernel's portable network
 //! stack. It accepts `http://` and `https://` URLs (or bare host names),
-//! follows simple redirects and renders HTML as a readable typographic column.
+//! follows simple redirects and renders HTML/CSS with the built-in web engine.
+//! Plain-text responses keep the readable typographic column.
 
 use crate::gfx::canvas::Rect;
 use crate::gfx::font::FontId;
@@ -8,10 +9,12 @@ use crate::gfx::theme::Theme;
 use crate::gfx::widgets::{self, ButtonStyle, Widget};
 // (Theme is part of the view signature so the reader can follow future tokens.)
 use crate::input::{KeyCode, KeyEvent};
-use crate::net::http::{BlockKind, HttpState};
+use crate::net::http::{resolve_href, parse_url, BlockKind, HttpState};
 use crate::net::{NetPhase, NetStack};
+use crate::web;
 use crate::wm::{AppContext, Command};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -19,11 +22,19 @@ use core::cell::{Cell, RefCell};
 const QUICK_URL: &str = "https://example.com/";
 const PAGE_MARGIN: i32 = 16;
 
+struct CachedLayout {
+    key: (u64, usize, i32, i32),
+    layout: Rc<web::Layout>,
+}
+
 pub struct BrowserApp {
     input: RefCell<String>,
     scroll: Cell<i32>,
     max_scroll: Cell<i32>,
     seen_generation: Cell<u64>,
+    layout_cache: RefCell<Option<CachedLayout>>,
+    /// Reading viewport in the coordinates passed to `view` (updated on paint).
+    reading_rect: Cell<Rect>,
 }
 
 impl BrowserApp {
@@ -33,7 +44,61 @@ impl BrowserApp {
             scroll: Cell::new(0),
             max_scroll: Cell::new(0),
             seen_generation: Cell::new(0),
+            layout_cache: RefCell::new(None),
+            reading_rect: Cell::new(Rect::new(0, 0, 0, 0)),
         }
+    }
+
+    fn layout_for(&self, html: &str, generation: u64, w: i32, h: i32) -> Rc<web::Layout> {
+        let key = (generation, html.len(), w.max(1), h.max(1));
+        if let Some(cached) = self.layout_cache.borrow().as_ref() {
+            if cached.key == key {
+                return cached.layout.clone();
+            }
+        }
+        let layout = Rc::new(web::render_document(html, key.2, key.3));
+        *self.layout_cache.borrow_mut() = Some(CachedLayout {
+            key,
+            layout: layout.clone(),
+        });
+        layout
+    }
+
+    /// Handle a click in content-local coordinates (same origin as `view`).
+    /// Returns true when a link was followed and navigation started.
+    pub fn on_click(&mut self, mx: i32, my: i32, ctx: &mut AppContext<'_>) -> bool {
+        if ctx.net.http.page.as_ref().and_then(|p| p.html.as_ref()).is_none() {
+            return false;
+        }
+        let reading = self.reading_rect.get();
+        if reading.w <= 0 || reading.h <= 0 || !reading.contains(mx, my) {
+            return false;
+        }
+        let cached = self.layout_cache.borrow().as_ref().and_then(|c| {
+            if c.key.0 == ctx.net.http.generation {
+                Some(c.layout.clone())
+            } else {
+                None
+            }
+        });
+        let Some(layout) = cached else {
+            return false;
+        };
+        let doc_x = mx - reading.x;
+        let doc_y = my - reading.y + self.scroll.get();
+        let Some(href) = web::link_at(&layout, doc_x, doc_y) else {
+            return false;
+        };
+        let href = href.to_string();
+        let Ok(base) = parse_url(&ctx.net.http.url) else {
+            return false;
+        };
+        let Some(target) = resolve_href(&base, &href) else {
+            return false;
+        };
+        self.navigate(&target, ctx);
+        (ctx.log)("MINIDESIGNOS_WEB_LINK");
+        true
     }
 
     fn navigate(&mut self, url: &str, ctx: &mut AppContext<'_>) {
@@ -147,6 +212,7 @@ impl BrowserApp {
         });
 
         let reading = Rect::new(x, sep_y + 12, w, (area.bottom() - 8 - (sep_y + 12)).max(40));
+        self.reading_rect.set(reading);
 
         let mut y = reading.y - self.scroll.get();
         let mut total_h = 0i32;
@@ -174,69 +240,85 @@ impl BrowserApp {
         };
 
         if let Some(page) = &http.page {
-            if !page.title.is_empty() {
+            if let Some(html) = &page.html {
+                // Real HTML/CSS rendering: lay out for the current reading
+                // viewport and paint the resulting display list.
+                let layout = self.layout_for(html, http.generation, reading.w, reading.h);
+                let max_scroll = (layout.height - reading.h).max(0);
+                let scroll = self.scroll.get().clamp(0, max_scroll);
+                self.scroll.set(scroll);
+                self.max_scroll.set(max_scroll);
+                total_h = layout.height;
+                out.push(Widget::WebPage {
+                    layout,
+                    viewport: reading,
+                    scroll,
+                });
+            } else {
+                if !page.title.is_empty() {
+                    push_wrapped(
+                        &mut out,
+                        &mut y,
+                        &mut total_h,
+                        page.title.clone(),
+                        FontId::Title,
+                        false,
+                        32,
+                        8,
+                    );
+                } else if !http.host.is_empty() {
+                    push_wrapped(
+                        &mut out,
+                        &mut y,
+                        &mut total_h,
+                        http.host.clone(),
+                        FontId::Title,
+                        false,
+                        32,
+                        8,
+                    );
+                }
                 push_wrapped(
                     &mut out,
                     &mut y,
                     &mut total_h,
-                    page.title.clone(),
-                    FontId::Title,
-                    false,
-                    32,
-                    8,
-                );
-            } else if !http.host.is_empty() {
-                push_wrapped(
-                    &mut out,
-                    &mut y,
-                    &mut total_h,
-                    http.host.clone(),
-                    FontId::Title,
-                    false,
-                    32,
-                    8,
-                );
-            }
-            push_wrapped(
-                &mut out,
-                &mut y,
-                &mut total_h,
-                format!(
-                    "{} · {} octets reçus{}{}",
-                    http.url,
-                    http.received,
-                    if http.truncated_body { " · tronqué" } else { "" },
-                    match &http.tls_summary {
-                        Some(summary) => format!(" · {}", summary),
-                        None => String::new(),
-                    }
-                ),
-                FontId::Tiny,
-                true,
-                18,
-                14,
-            );
-            for block in &page.blocks {
-                let (font, muted, line_h, gap_after, text) = match block.kind {
-                    BlockKind::Heading => (FontId::Title, false, 30, 8, block.text.clone()),
-                    BlockKind::Paragraph => (FontId::Body, false, 23, 13, block.text.clone()),
-                    BlockKind::Bullet => (FontId::Body, false, 23, 6, block.text.clone()),
-                    BlockKind::Quote => (FontId::Body, true, 23, 13, block.text.clone()),
-                    BlockKind::Code => (FontId::Small, false, 18, 12, block.text.clone()),
-                };
-                push_wrapped(&mut out, &mut y, &mut total_h, text, font, muted, line_h, gap_after);
-            }
-            if page.blocks.is_empty() {
-                push_wrapped(
-                    &mut out,
-                    &mut y,
-                    &mut total_h,
-                    "Cette page ne contient aucun texte lisible.".to_string(),
-                    FontId::Body,
+                    format!(
+                        "{} · {} octets reçus{}{}",
+                        http.url,
+                        http.received,
+                        if http.truncated_body { " · tronqué" } else { "" },
+                        match &http.tls_summary {
+                            Some(summary) => format!(" · {}", summary),
+                            None => String::new(),
+                        }
+                    ),
+                    FontId::Tiny,
                     true,
-                    23,
-                    12,
+                    18,
+                    14,
                 );
+                for block in &page.blocks {
+                    let (font, muted, line_h, gap_after, text) = match block.kind {
+                        BlockKind::Heading => (FontId::Title, false, 30, 8, block.text.clone()),
+                        BlockKind::Paragraph => (FontId::Body, false, 23, 13, block.text.clone()),
+                        BlockKind::Bullet => (FontId::Body, false, 23, 6, block.text.clone()),
+                        BlockKind::Quote => (FontId::Body, true, 23, 13, block.text.clone()),
+                        BlockKind::Code => (FontId::Small, false, 18, 12, block.text.clone()),
+                    };
+                    push_wrapped(&mut out, &mut y, &mut total_h, text, font, muted, line_h, gap_after);
+                }
+                if page.blocks.is_empty() {
+                    push_wrapped(
+                        &mut out,
+                        &mut y,
+                        &mut total_h,
+                        "Cette page ne contient aucun texte lisible.".to_string(),
+                        FontId::Body,
+                        true,
+                        23,
+                        12,
+                    );
+                }
             }
         } else if http.is_busy() {
             let heading = match http.state {
@@ -323,7 +405,7 @@ impl BrowserApp {
                 &mut out,
                 &mut y,
                 &mut total_h,
-                "Saisissez une adresse HTTP ou HTTPS puis validez avec Entrée ou « Aller ». MiniDesignOS affiche les pages en texte lisible : titres, paragraphes, listes et citations.".to_string(),
+                "Saisissez une adresse HTTP ou HTTPS puis validez avec Entrée ou « Aller ». MiniDesignOS rend les pages HTML et CSS : titres, cartes, colonnes, tableaux et liens cliquables.".to_string(),
                 FontId::Body,
                 false,
                 23,
@@ -333,7 +415,7 @@ impl BrowserApp {
                 &mut out,
                 &mut y,
                 &mut total_h,
-                "HTTPS : TLS 1.3 · TLS 1.2 · RSA · X25519 · certificats vérifiés. JavaScript et CSS ne sont pas pris en charge.".to_string(),
+                "HTTPS : TLS 1.3 · TLS 1.2 · RSA · X25519 · certificats vérifiés. JavaScript, polices et images distantes ne sont pas pris en charge ; les images s'affichent en légende.".to_string(),
                 FontId::Small,
                 true,
                 19,
@@ -465,5 +547,122 @@ mod tests {
         assert_eq!(net.http.generation, 1);
         assert_eq!(net.http.state, HttpState::Failed); // offline stack
         assert!(net.http.error.is_some());
+    }
+
+    fn loaded_html_page(mut net: NetStack, html: &str, url: &str) -> NetStack {
+        net.http.generation = 1;
+        net.http.url = url.to_string();
+        net.http.state = HttpState::Done;
+        net.http.page = Some(crate::net::http::parse_html_document(html));
+        net
+    }
+
+    #[test]
+    fn html_page_renders_as_web_widget_and_is_cached() {
+        let theme = Theme::default();
+        let html = "<html><head><style>body{margin:0;background:#f0f0f2}.card{width:300px;margin:20px auto;padding:16px;background:#fdfdff;border-radius:8px}</style></head>\
+                    <body><div class=\"card\"><h1>Bonjour</h1><p>Un <a href=\"/suite\">lien</a> ici.</p></div></body></html>";
+        let net = loaded_html_page(NetStack::new(), html, "https://example.com/");
+        let app = BrowserApp::new();
+        let area = Rect::new(0, 0, 700, 500);
+        let view = app.view(area, &theme, &net);
+        let (layout, viewport) = view
+            .iter()
+            .find_map(|w| match w {
+                Widget::WebPage { layout, viewport, .. } => Some((layout.clone(), *viewport)),
+                _ => None,
+            })
+            .expect("web page widget");
+        assert!(layout.height > 50);
+        assert!(!layout.links.is_empty());
+        // No legacy reader text for HTML pages.
+        assert!(!view.iter().any(|w| matches!(w, Widget::Wrapped { .. })));
+        // A second view with the same geometry and generation reuses the Rc.
+        let view2 = app.view(area, &theme, &net);
+        let layout2 = view2
+            .iter()
+            .find_map(|w| match w {
+                Widget::WebPage { layout, .. } => Some(layout.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(Rc::ptr_eq(&layout, &layout2));
+        // A viewport width change triggers a fresh responsive layout.
+        app.view(Rect::new(0, 0, 520, 500), &theme, &net);
+        let layout3 = app
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .map(|c| c.layout.clone())
+            .unwrap();
+        assert!(!Rc::ptr_eq(&layout, &layout3));
+        // Link region maps to content-local coordinates (use the layout that
+        // matches the current reading viewport after the resize above).
+        let _ = viewport;
+        let link = layout3.links[0].rect;
+        let reading = app.reading_rect.get();
+        let mx = reading.x + link.x + 2;
+        let my = reading.y + link.y + 2;
+        let info = SystemInfo::default();
+        let mut theme2 = Theme::default();
+        let mut input_layout = Layout::Qwerty;
+        let mut focus = 0usize;
+        let mut net_mut = net;
+        let mut ctx = AppContext {
+            theme: &mut theme2,
+            layout: &mut input_layout,
+            info: &info,
+            ticks: 42,
+            focus_index: &mut focus,
+            net: &mut net_mut,
+            log: |_| {},
+        };
+        let mut app = app;
+        assert!(app.on_click(mx, my, &mut ctx));
+        assert_eq!(net_mut.http.generation, 2);
+        assert_eq!(net_mut.http.url, "https://example.com/suite");
+        assert!(app.input.borrow().ends_with("/suite"));
+    }
+
+    #[test]
+    fn plain_text_page_keeps_legacy_reader_column() {
+        let theme = Theme::default();
+        let mut net = NetStack::new();
+        net.http.generation = 1;
+        net.http.url = "http://example.com/notes.txt".to_string();
+        net.http.state = HttpState::Done;
+        net.http.page = Some(crate::net::http::parse_page(b"Bonjour\n\nMonde", "text/plain", false));
+        let view = BrowserApp::new().view(Rect::new(0, 0, 700, 500), &theme, &net);
+        assert!(!view.iter().any(|w| matches!(w, Widget::WebPage { .. })));
+        assert!(view.iter().any(|w| matches!(w, Widget::Wrapped { text, .. } if text == "Bonjour")));
+    }
+
+    #[test]
+    fn click_outside_link_does_not_navigate() {
+        let theme = Theme::default();
+        let net = loaded_html_page(
+            NetStack::new(),
+            "<html><body><p>Texte <a href=\"/x\">lien</a></p></body></html>",
+            "https://example.com/page",
+        );
+        let mut app = BrowserApp::new();
+        app.view(Rect::new(0, 0, 700, 500), &theme, &net);
+        let reading = app.reading_rect.get();
+        let info = SystemInfo::default();
+        let mut theme2 = Theme::default();
+        let mut input_layout = Layout::Qwerty;
+        let mut focus = 0usize;
+        let mut net_mut = net;
+        let mut ctx = AppContext {
+            theme: &mut theme2,
+            layout: &mut input_layout,
+            info: &info,
+            ticks: 42,
+            focus_index: &mut focus,
+            net: &mut net_mut,
+            log: |_| {},
+        };
+        assert!(!app.on_click(reading.x + 2, reading.y + 2, &mut ctx));
+        assert_eq!(net_mut.http.generation, 1);
     }
 }

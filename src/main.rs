@@ -418,6 +418,12 @@ pub extern "C" fn kernel_main() -> ! {
                     match desktop.net.http.state {
                         HttpState::Done => {
                             let blocks = desktop.net.http.page.as_ref().map_or(0, |p| p.blocks.len());
+                            let html = desktop
+                                .net
+                                .http
+                                .page
+                                .as_ref()
+                                .map_or(false, |p| p.html.is_some());
                             let title = desktop
                                 .net
                                 .http
@@ -429,10 +435,11 @@ pub extern "C" fn kernel_main() -> ! {
                                 Level::Info,
                                 "test",
                                 format_args!(
-                                    "page reçue status={} octets={} blocs={} titre=\"{}\"",
+                                    "page reçue status={} octets={} blocs={} html={} titre=\"{}\"",
                                     desktop.net.http.status_code.unwrap_or(0),
                                     desktop.net.http.received,
                                     blocks,
+                                    html,
                                     title
                                 ),
                             );

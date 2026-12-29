@@ -2,24 +2,87 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<title>Atelier &amp; Lecture — Page de test</title>
-<style>body { color: #333; font-family: sans-serif; }</style>
-<script>console.log('ce script doit être ignoré');</script>
+<title>Atelier — MiniDesignOS</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f3eee4; color: #2a241d; font-family: sans-serif; font-size: 15px; line-height: 1.5; }
+  .page { width: 720px; max-width: 100%; margin: 0 auto; padding: 24px; }
+  .hero { background: linear-gradient(135deg, #1f1b16, #3b2a20); color: #fff7ea; padding: 26px; border-radius: 12px; }
+  .kicker { font-size: 12px; text-transform: uppercase; color: #f0a07e; margin-bottom: 8px; }
+  .hero h1 { margin: 0 0 8px; font-size: 34px; line-height: 1.15; }
+  .hero p { margin: 0; color: #e9dcc9; }
+  .badges { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+  .badge { background: #bc4529; color: #ffffff; padding: 4px 10px; border-radius: 999px; font-size: 12px; }
+  .badge.alt { background: transparent; border: 1px solid #e9dcc9; color: #f6ecdc; }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 18px; }
+  .card { background: #fffdf8; border: 1px solid #ddd2bf; border-radius: 10px; padding: 16px; }
+  .card h2 { margin: 0 0 6px; font-size: 18px; color: #bc4529; }
+  .card p { margin: 0; font-size: 13px; color: #5b5145; }
+  .panel { display: flex; gap: 18px; margin-top: 18px; }
+  .panel .main { flex: 1; }
+  .panel .side { width: 220px; background: #fffdf8; border: 1px solid #ddd2bf; border-radius: 10px; padding: 14px; }
+  .panel h2 { margin: 0 0 8px; font-size: 19px; }
+  .panel p { margin: 0 0 10px; }
+  .side h3 { margin: 0 0 8px; font-size: 14px; text-transform: uppercase; color: #7d7568; }
+  .side ul { margin: 0; padding-left: 18px; }
+  .side li { margin-bottom: 4px; font-size: 13px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; background: #fffdf8; }
+  th { text-align: left; background: #e9e1d3; color: #2a241d; font-size: 12px; text-transform: uppercase; padding: 8px; border: 1px solid #ddd2bf; }
+  td { padding: 8px; border: 1px solid #ddd2bf; font-size: 13px; }
+  blockquote { margin: 18px 0 0; padding: 12px 16px; border-left: 4px solid #bc4529; background: #fff8ef; color: #5b5145; }
+  a { color: #bc4529; text-decoration: underline; }
+  .footer { margin-top: 20px; color: #7d7568; font-size: 12px; }
+  @media (max-width: 560px) {
+    .cards { grid-template-columns: 1fr; }
+    .panel { display: block; }
+    .panel .side { width: auto; margin-top: 12px; }
+  }
+</style>
 </head>
 <body>
-<h1>MiniDesignOS lit le Web</h1>
-<p>Cette page est servie par un petit serveur HTTP local sur l'hôte. Le noyau Rust l'a téléchargée avec sa propre pile TCP/IP : découverte DHCP, résolution ARP, connexion TCP, requête HTTP/1.0 et lecture du HTML.</p>
-<h2>Ce qui fonctionne</h2>
-<ul>
-<li>Adressage IPv4 et ARP</li>
-<li>Client DHCP et DNS</li>
-<li>TCP minimal avec retransmission</li>
-<li>Lecture HTML : titres, paragraphes, listes</li>
-</ul>
-<blockquote>Un navigateur sobre, sans JavaScript ni HTTPS, qui privilégie le texte.</blockquote>
-<p>Les entités HTML comme &eacute;, &agrave;, &ccedil; et &laquo; guillemets &raquo; sont décodées correctement. Les scripts et les styles sont supprimés avant l'affichage.</p>
-<pre>GET / HTTP/1.0
-Host: exemple.local</pre>
-<p>Fin de la page de test.</p>
+<div class="page">
+  <div class="hero">
+    <div class="kicker">Moteur de rendu HTML/CSS</div>
+    <h1>MiniDesignOS lit le Web</h1>
+    <p>Cette page locale est téléchargée par la pile TCP/IP du noyau puis mise en page par le moteur CSS intégré : boîtes, couleurs, dégradés, grilles et flexbox.</p>
+    <div class="badges">
+      <span class="badge">HTML tolérant</span>
+      <span class="badge">CSS cascade</span>
+      <span class="badge alt">Sans JavaScript</span>
+      <span class="badge alt">TLS 1.3</span>
+    </div>
+  </div>
+
+  <div class="cards">
+    <div class="card"><h2>Mise en page</h2><p>Marges, marges automatiques, bordures, arrondis et largeurs en pourcentage ou en pixels.</p></div>
+    <div class="card"><h2>Grille</h2><p>Trois colonnes égales avec espacement, illustrées par ces cartes en grille CSS.</p></div>
+    <div class="card"><h2>Flexbox</h2><p>Alignements, retour à la ligne et éléments extensibles dans les barres de badges.</p></div>
+  </div>
+
+  <div class="panel">
+    <div class="main">
+      <h2>Ce qui fonctionne</h2>
+      <p>Les feuilles de style intégrées et les styles en ligne alimentent une cascade complète, avec les règles de l'agent utilisateur, les variables CSS et les requêtes média. Les liens de la page sont cliquables : essayez <a href="page2.html">la page de démonstration</a>.</p>
+      <table>
+        <tr><th>Élément</th><th>Rendu</th></tr>
+        <tr><td>Titres et paragraphes</td><td>Retour à la ligne automatique</td></tr>
+        <tr><td>Listes et tableaux</td><td>Puces et colonnes alignées</td></tr>
+        <tr><td>Liens</td><td>Couleur, soulignement, clic</td></tr>
+        <tr><td>Images</td><td>Légende de remplacement</td></tr>
+      </table>
+      <blockquote>Un navigateur sobre, sans JavaScript : le HTML et le CSS suffisent à raconter une page.</blockquote>
+    </div>
+    <div class="side">
+      <h3>Raccourcis</h3>
+      <ul>
+        <li>Entrée pour naviguer</li>
+        <li>Page haut / bas</li>
+        <li>Alt+M pour le thème</li>
+        <li>Alt+F5 pour le navigateur</li>
+      </ul>
+    </div>
+  </div>
+  <div class="footer">Page de test servie en HTTP local · Moteur MiniDesignOS v0.4.3</div>
+</div>
 </body>
 </html>

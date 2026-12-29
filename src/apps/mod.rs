@@ -127,6 +127,15 @@ impl AppState {
             Self::Browser(a) => a.on_key(ev, ctx),
         }
     }
+
+    /// Content-area click hook. Returns true when the app consumed the click
+    /// (for example, following a hyperlink in the browser viewport).
+    pub fn on_click(&mut self, mx: i32, my: i32, ctx: &mut AppContext<'_>) -> bool {
+        match self {
+            Self::Browser(a) => a.on_click(mx, my, ctx),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

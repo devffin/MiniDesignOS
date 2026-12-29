@@ -4,6 +4,8 @@ use super::canvas::{Canvas, Rect};
 use super::color::Rgb;
 use super::font::{self, FontId};
 use super::theme::Theme;
+use crate::web;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -67,6 +69,12 @@ pub enum Widget {
         rect: Rect,
         font: FontId,
     },
+    /// A laid-out HTML document painted with the built-in CSS renderer.
+    WebPage {
+        layout: Rc<web::Layout>,
+        viewport: Rect,
+        scroll: i32,
+    },
 }
 
 impl Widget {
@@ -93,6 +101,7 @@ impl Widget {
             | Widget::Logo { rect }
             | Widget::Wrapped { rect, .. }
             | Widget::Accent { rect, .. } => *rect,
+            Widget::WebPage { viewport, .. } => *viewport,
         }
     }
 }
@@ -188,6 +197,9 @@ pub fn render(canvas: &mut Canvas<'_>, theme: &Theme, widget: &Widget, focused: 
         }
         Widget::Accent { text, rect, font } => {
             canvas.draw_text(text, rect.x, baseline(*rect, *font), *font, theme.accent_color);
+        }
+        Widget::WebPage { layout, viewport, scroll } => {
+            web::paint(canvas, layout, *viewport, *scroll);
         }
     }
 }

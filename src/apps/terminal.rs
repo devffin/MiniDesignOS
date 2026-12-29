@@ -7,8 +7,10 @@ use crate::gfx::font::FontId;
 use crate::gfx::theme::{Accent, ThemeMode};
 use crate::gfx::widgets::Widget;
 use crate::input::{KeyCode, KeyEvent, Layout};
-use crate::net::{format_mac, NetStack};
-use crate::util::{format_bytes, format_uptime, TextBuf};
+use crate::net::{format_mac, NetStack, NtpState};
+use crate::util::{
+    format_bytes, format_uptime, format_utc_datetime, format_utc_hms, TextBuf,
+};
 use crate::wm::{AppContext, Command};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -65,8 +67,8 @@ impl TerminalApp {
         match cmd.as_str() {
             "aide" | "help" | "?" => {
                 self.push(
-                    "Commandes : aide, effacer, infos, reseau, web [url], apps,\n\
-                     ouvrir <app>, calc <expr>, theme sombre|clair,\n\
+                    "Commandes : aide, effacer, infos, reseau, heure, ntp [sync],\n\
+                     web [url], apps, ouvrir <app>, calc <expr>, theme sombre|clair,\n\
                      accent <couleur>, clavier azerty|qwerty, echo <texte>,\n\
                      tempo, quitter, eteindre, redemarrer, veille",
                 );
@@ -94,18 +96,86 @@ impl TerminalApp {
                 let gw_s = status.gateway.format(&mut gw).to_string();
                 let dns_s = status.dns.format(&mut dns).to_string();
                 let mac_s = format_mac(status.mac, &mut mac).to_string();
+                let time_line = match ctx.net.current_unix(ctx.ticks) {
+                    Some(unix) => {
+                        let mut dt = TextBuf::<32>::new();
+                        alloc::format!(
+                            "{} UTC ({})",
+                            format_utc_datetime(unix, &mut dt),
+                            ctx.net.clock_source().label()
+                        )
+                    }
+                    None => "indisponible".to_string(),
+                };
+                let ntp_state = ctx.net.ntp_status().state.label();
                 self.push(&alloc::format!(
-                    "Réseau : {} ({})\nIP : {}   Passerelle : {}   DNS : {}\nMAC : {}\nWeb (HTTP/HTTPS) : {}   Trames : {} reçues / {} envoyées",
+                    "Réseau : {} ({})\nIP : {}   Passerelle : {}   DNS : {}\nMAC : {}\nHeure : {}   NTP : {}\nWeb (HTTP/HTTPS) : {}   Trames : {} reçues / {} envoyées",
                     status.phase.label(),
                     if status.present { "carte e1000" } else { "aucune carte" },
                     ip_s,
                     gw_s,
                     dns_s,
                     mac_s,
+                    time_line,
+                    ntp_state,
                     ctx.net.http.state.label(),
                     ctx.net.rx_frames,
                     ctx.net.tx_frames
                 ));
+            }
+            "heure" | "time" | "date" => {
+                let time = ctx.net.time_status(ctx.ticks);
+                match time.unix {
+                    Some(unix) => {
+                        let mut dt = TextBuf::<32>::new();
+                        let text = format_utc_datetime(unix, &mut dt).to_string();
+                        self.push(&alloc::format!(
+                            "Heure UTC : {} UTC\nSource : {} · NTP : {} ({})",
+                            text,
+                            time.source.label(),
+                            time.ntp.state.label(),
+                            ctx.net.ntp_server()
+                        ));
+                    }
+                    None => self.push("Heure UTC : indisponible (horloge système non réglée)"),
+                }
+            }
+            "ntp" | "horloge" => {
+                let action = arg.to_ascii_lowercase();
+                if action.is_empty() || action == "sync" || action == "synchroniser" {
+                    if ctx.net.request_time_sync(ctx.ticks) {
+                        self.push("Synchronisation NTP demandée.");
+                    } else {
+                        self.push("Synchronisation NTP impossible : réseau indisponible.");
+                    }
+                } else if action != "etat" && action != "état" && action != "status" {
+                    self.push("Usage : ntp [sync|etat]");
+                    return None;
+                }
+                let st = ctx.net.ntp_status();
+                let mut text = alloc::format!(
+                    "NTP : {} · serveur {}",
+                    st.state.label(),
+                    ctx.net.ntp_server()
+                );
+                if let Some(ip) = st.server_ip {
+                    let mut ipb = TextBuf::<20>::new();
+                    text.push_str(&alloc::format!(" ({})", ip.format(&mut ipb)));
+                }
+                if st.state == NtpState::Synced || st.last_sync_tick.is_some() {
+                    text.push_str(&alloc::format!(
+                        "\nStrate : {} · Décalage : {:+} ms · Délai : {} ms",
+                        st.stratum, st.offset_ms, st.delay_ms
+                    ));
+                    if let Some(tick) = st.last_sync_tick {
+                        let mut hb = TextBuf::<16>::new();
+                        let sync_time = format_utc_hms(ctx.net.current_unix(tick).unwrap_or(0), &mut hb).to_string();
+                        text.push_str(&alloc::format!("\nDernière synchro : {} UTC", sync_time));
+                    }
+                } else if let Some(err) = ctx.net.ntp_error() {
+                    text.push_str(&alloc::format!("\nDétail : {}", err));
+                }
+                self.push(&text);
             }
             "web" | "navigateur" | "browser" | "http" | "fetch" => {
                 if !arg.is_empty() {
@@ -322,5 +392,19 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("Sleep")));
         let (_, lines) = run("aide");
         assert!(lines.iter().any(|l| l.contains("redemarrer") && l.contains("veille")));
+    }
+
+    #[test]
+    fn time_and_ntp_commands() {
+        let (_, lines) = run("heure");
+        assert!(lines.iter().any(|l| l.contains("indisponible")), "lines={:?}", lines);
+        let (_, lines) = run("ntp");
+        assert!(lines.iter().any(|l| l.contains("NTP") && l.contains("pool.ntp.org")), "lines={:?}", lines);
+        let (_, lines) = run("ntp etat");
+        assert!(lines.iter().any(|l| l.contains("Inactif")), "lines={:?}", lines);
+        let (_, lines) = run("reseau");
+        assert!(lines.iter().any(|l| l.contains("Heure") && l.contains("NTP")));
+        let (_, lines) = run("aide");
+        assert!(lines.iter().any(|l| l.contains("heure") && l.contains("ntp")));
     }
 }

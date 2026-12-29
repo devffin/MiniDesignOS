@@ -26,7 +26,7 @@ use minidesignos::gfx::theme::{Accent, Theme, ThemeMode};
 use minidesignos::input::{DecoderState, Layout, MouseDecoder};
 use minidesignos::logging::{self, format_timestamp, Level};
 use minidesignos::net::http::HttpState;
-use minidesignos::net::{format_mac, NetPhase};
+use minidesignos::net::{format_mac, ClockSource, NetPhase};
 use minidesignos::power::{render_sleep, PowerAction, PowerScreen};
 use minidesignos::util::{format_bytes, utc_from_unix, TextBuf};
 use minidesignos::wm::{Desktop, SystemInfo};
@@ -77,6 +77,13 @@ fn parse_layout(cmd: &str) -> Layout {
         }
     }
     Layout::Azerty
+}
+
+fn parse_ntpserver(cmd: &str) -> Option<&str> {
+    cmd.split_whitespace()
+        .find_map(|t| t.strip_prefix("ntpserver="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_theme(cmd: &str) -> Theme {
@@ -198,6 +205,7 @@ pub extern "C" fn kernel_main() -> ! {
     let selftest_mode = cmdline.split_whitespace().any(|t| t.eq_ignore_ascii_case("selftest"));
     let layout = parse_layout(cmdline);
     let theme = parse_theme(cmdline);
+    let ntpserver = parse_ntpserver(cmdline);
     let log_level = logging::parse_log_level(cmdline).unwrap_or(Level::Info);
     set_log_level(log_level);
     log_fmt(
@@ -249,6 +257,9 @@ pub extern "C" fn kernel_main() -> ! {
         }
         _ => log_info("wm", msg),
     });
+    if let Some(server) = ntpserver {
+        desktop.net.set_ntp_server(server);
+    }
     desktop.init_workspace(&info, 0);
     log_info("wm", "MINIDESIGNOS_APPS_READY");
 
@@ -281,7 +292,7 @@ pub extern "C" fn kernel_main() -> ! {
     desktop.net.mix_entropy(&arch::rtc::entropy_sample(start_tick));
     match arch::rtc::read_unix_time() {
         Some(secs) => {
-            desktop.net.set_wall_clock(secs);
+            desktop.net.set_wall_clock_at(secs, start_tick, ClockSource::Cmos);
             desktop.net.mix_entropy(&secs.to_le_bytes());
             let (year, month, day, hour, minute, second) = utc_from_unix(secs);
             log_fmt(
@@ -302,6 +313,7 @@ pub extern "C" fn kernel_main() -> ! {
     }
     let mut last_net_phase = desktop.net.status().phase;
     let mut net_ok_logged = false;
+    let mut last_ntp_sync_tick: Option<u64> = None;
     let mut last_rx = 0u64;
     let mut last_tx = 0u64;
     // Optional deterministic HTTP check: `nettest=http://host:port/path`.
@@ -353,6 +365,12 @@ pub extern "C" fn kernel_main() -> ! {
                 } else {
                     log_info("net", &line.text);
                 }
+            }
+            let ntp_sync_tick = desktop.net.ntp_status().last_sync_tick;
+            if ntp_sync_tick.is_some() && ntp_sync_tick != last_ntp_sync_tick {
+                last_ntp_sync_tick = ntp_sync_tick;
+                log_info("net", "MINIDESIGNOS_NTP_OK");
+                dirty = true;
             }
             let phase = desktop.net.status().phase;
             if phase != last_net_phase {

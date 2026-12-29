@@ -1,20 +1,20 @@
 # MiniDesignOS
 
-> Current version: **0.4.1.0** (pre-1.0, unstable base)
+> Current version: **0.4.2.0** (pre-1.0, unstable base)
 
 MiniDesignOS is a tiny, design-first **x86_64 operating system** with a homemade Rust kernel.  
 Temporary project name: **MiniDesignOS**.
 
-The current base pairs an editorial, utilitarian interface with a small desktop driven by keyboard and mouse, and a real HTTP/HTTPS internet stack written from scratch, including a compact TLS 1.2 client with certificate validation:
+The current base pairs an editorial, utilitarian interface with a small desktop driven by keyboard and mouse, and a real HTTP/HTTPS internet stack written from scratch, including a compact TLS 1.3 / TLS 1.2 client with certificate validation and SNTP time synchronization:
 
 - Homemade `no_std` Rust kernel (Limine boot protocol, BIOS/UEFI bootable ISO)
 - **Atelier** design identity: warm paper (light) and warm ink (dark) themes, hairline rules, flat surfaces, vermilion accent by default, no wallpaper and no glow
 - Editorial boot, power and sleep screens (left-anchored masthead, numbered steps, hairline progress rule, smooth fade into the desktop)
 - PS/2 mouse support: on-screen pointer, clickable launcher and controls, draggable windows
 - Simple window manager with rounded corners, monochrome window controls (`×` close, `−` minimize, `+` maximize/restore) and left-aligned titles
-- Menu bar with wordmark, **Applications** launcher, uptime, keyboard layout, live network status and theme name
+- Menu bar with wordmark, **Applications** launcher, uptime, UTC clock (`HH:MM UTC`), keyboard layout, live network status and theme name
 - **Power options** in the system menu: **Éteindre**, **Redémarrer**, **Mettre en veille** and **Annuler**, with dedicated shutdown, restart and sleep screens
-- **Internet**: Intel e1000 NIC driver, portable IPv4 stack (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP), an HTTP/1.0 client with redirects, chunked decoding and an HTML reading view, and a from-scratch HTTPS/TLS 1.2 client (X25519, AES-128-GCM, RSA certificates verified against an embedded root store)
+- **Internet**: Intel e1000 NIC driver, portable IPv4 stack (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP), an HTTP/1.0 client with redirects, chunked decoding and an HTML reading view, a from-scratch HTTPS/TLS 1.3 client with TLS 1.2 fallback (X25519, AES-128-GCM, RSA certificates verified against an embedded root store), and an SNTP v4 time client (NTP) that sets the wall clock from `pool.ntp.org`
 - Built-in apps (French UI): **À propos**, **Terminal**, **Calculateur**, **Paramètres**, **Navigateur**
 - AZERTY (default) and QWERTY layouts, including AltGr symbols and numeric keypad input
 - Structured COM1 serial logs with timestamps, severity levels, module tags and detailed exception/panic diagnostics (see [Serial logs](#serial-logs))
@@ -26,7 +26,7 @@ The current base pairs an editorial, utilitarian interface with a small desktop 
 ## Screens / UX (textual)
 
 - **Boot**: flat paper or warm ink surface with a masthead (emblem, wordmark, architecture note) and hairline rule at the top; a numbered step, French status line, percentage and hairline progress rule anchored at the bottom; the desktop fades in underneath once boot completes.
-- **Desktop**: flat canvas (no wallpaper). The top menu bar shows the emblem and wordmark, the **Applications** menu, then on the right the uptime, layout (`AZERTY`/`QWERTY`), a network dot with label (`En ligne`, `Connexion…`, `Hors ligne`, `Sans carte`) and the theme name (`Clair`/`Sombre`).
+- **Desktop**: flat canvas (no wallpaper). The top menu bar shows the emblem and wordmark, the **Applications** menu, then on the right the uptime, the UTC clock (`HH:MM UTC`, `--:-- UTC` until a clock is available), layout (`AZERTY`/`QWERTY`), a network dot with label (`En ligne`, `Connexion…`, `Hors ligne`, `Sans carte`) and the theme name (`Clair`/`Sombre`). **À propos** also lists the current UTC time and NTP status.
 - **Windows**: rounded radius 5, hairline border, flat surface, restrained offset shadow. The focused window gets an accent top rule and an accent marker before its left-aligned title. Controls are monochrome glyphs: `×` closes, `−` minimizes, `+` maximizes/restores.
 - **Launcher / Applications**: an editorial panel with an `Applications` header and `Échap pour fermer` hint; rows show the app name and shortcut. The last row, **Option d'alimentation**, expands a submenu to the right with numbered actions: `1 Éteindre`, `2 Redémarrer`, `3 Mettre en veille`, plus `Annuler`.
 - **Power**: **Éteindre** or **Redémarrer** shows a full-screen Atelier layout (same masthead, statement and step text, hairline progress rule) before the firmware powers off or resets the machine. **Mettre en veille** shows a quiet warm-black screen with a slow breathing accent dot; any key press or mouse click wakes the desktop.
@@ -39,13 +39,14 @@ The network stack is split between a portable, host-testable core in `src/net/` 
 
 - **NIC**: PCI configuration-space scan (`0xCF8`/`0xCFC`) for Intel e1000 devices (`8086:100e`, `8086:100f`, `8086:10d3`, `8086:10ea`). The driver maps the 128 KiB MMIO BAR into its own uncached PML4 slot (`0xffff9000_0000_0000`), resets the controller, masks interrupts and uses 32-entry legacy RX/TX descriptor rings in heap memory. Frames are polled from the main loop.
 - **Link layers**: Ethernet II framing, ARP cache with request/reply and learning from incoming IPv4 frames, IPv4 with checksum validation (fragmented packets are dropped).
-- **Transport / control**: ICMP echo request/reply, UDP, a DHCP client (Discover/Offer/Request/Ack with retries), an A-record DNS resolver (UDP port 53, compression pointer skipping, retries) and a minimal TCP client (three-way handshake, retransmission of SYN and data, in-order receive, FIN handling).
+- **Transport / control**: ICMP echo request/reply, UDP, a DHCP client (Discover/Offer/Request/Ack with retries), an A-record DNS resolver (UDP port 53, compression pointer skipping, retries, shared between HTTP and NTP with HTTP priority) and a minimal TCP client (three-way handshake, retransmission of SYN and data, in-order receive, FIN handling).
 - **HTTP/HTTPS**: HTTP/1.0 requests with `Host`, `User-Agent: MiniDesignOS/<version>`, `Accept` and `Connection: close`; responses are limited to 128 KiB, URLs to 220 characters, and up to 3 redirects are followed (including `http://` ↔ `https://` redirects). `Content-Length`, `Transfer-Encoding: chunked` and close-delimited bodies are supported.
-- **TLS 1.2** (`src/net/tls/`): a from-scratch TLS 1.2 client negotiating `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` (0xC02F) with X25519 key exchange, AES-128-GCM record protection, SHA-256/HMAC/PRF, RSA PKCS#1 v1.5 and RSA-PSS handshake signatures (SHA-256/384/512), SNI, extended master secret (RFC 7627), secure renegotiation indication, alerts and `close_notify`. Certificate chains are validated against an embedded snapshot of 112 Mozilla/Ubuntu root CAs (`src/net/tls/roots.bin`): issuer/subject path building, RSA PKCS#1 v1.5 signatures, validity window checked against the CMOS RTC, SAN DNS names (single leftmost-label wildcards) or IPv4 SANs, BasicConstraints/KeyUsage/ExtendedKeyUsage.
-- **Crypto** (`src/net/crypto/`): zero-dependency `no_std` SHA-256/384/512, HMAC-SHA256, TLS 1.2 PRF, AES-128-GCM, X25519, big-integer RSA verification with PKCS#1 v1.5 and RSA-PSS (MGF1) — all checked against standard test vectors in the host test suite.
+- **TLS 1.3 & TLS 1.2** (`src/net/tls/`): a from-scratch client that offers TLS 1.3 `TLS_AES_128_GCM_SHA256` (0x1301) with an X25519 key share, HKDF-SHA256 key schedule and transcript hash, RSA-PSS `CertificateVerify` (SHA-256/384/512), encrypted handshake records (`EncryptedExtensions`, `Certificate`, `CertificateVerify`, `Finished`), TLSInnerPlaintext records with per-record nonces and compatibility ChangeCipherSpec. Servers that select TLS 1.2 fall back to `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` (0xC02F) with X25519, AES-128-GCM, SHA-256/HMAC/PRF, RSA PKCS#1 v1.5 and RSA-PSS handshake signatures, extended master secret (RFC 7627) and secure renegotiation indication; downgrade sentinels are checked. Both versions use SNI, alerts and `close_notify`. Certificate chains are validated against an embedded snapshot of 112 Mozilla/Ubuntu root CAs (`src/net/tls/roots.bin`): issuer/subject path building, RSA PKCS#1 v1.5 signatures, validity window checked against the wall clock (CMOS RTC at boot, then NTP-synchronized UTC), SAN DNS names (single leftmost-label wildcards) or IPv4 SANs, BasicConstraints/KeyUsage/ExtendedKeyUsage.
+- **Time / NTP** (`src/net/ntp.rs`): a small SNTP v4 client over UDP port 123 (local port 53123) using `pool.ntp.org` by default, configurable at build/boot time with `ntpserver=<host|ipv4>` on the kernel cmdline (or `NetStack::set_ntp_server`). It starts automatically once DHCP is online, retries every 3 s up to 3 attempts (15 s overall timeout), resynchronizes daily, validates mode/version/stratum/originate timestamps and rejects implausible dates (outside 2000–2100). On success the wall clock switches to the NTP source and logs `NTP : heure synchronisée …`; failures log `NTP erreur : …`. `NetStack::current_unix(ticks)` extrapolates UTC from the last wall-clock setting with PIT ticks and is used for TLS certificate validity, the menu-bar clock, **À propos** and the terminal. The kernel also logs `MINIDESIGNOS_NTP_OK` once per successful sync when a NIC is present.
+- **Crypto** (`src/net/crypto/`): zero-dependency `no_std` SHA-256/384/512, HMAC-SHA256, TLS 1.2 PRF, HKDF-SHA256 / TLS 1.3 key schedule labels, AES-128-GCM, X25519, big-integer RSA verification with PKCS#1 v1.5 and RSA-PSS (MGF1) — all checked against standard test vectors in the host test suite.
 - **Reader**: HTML is converted into readable blocks (title, headings, paragraphs, bullet lists, quotes, preformatted code); `<script>`, `<style>` and tags are stripped, common HTML entities are decoded, and whitespace is normalized. Plain text and other non-HTML bodies are shown as paragraphs.
 
-Limitations (by design, for now): HTTPS is **TLS 1.2 with RSA certificates and X25519 only** — no TLS 1.3, no ECDSA/Ed25519 certificates (ECDSA-only sites such as Wikipedia are refused with a French explanation), no P-256/P-384, no session resumption, OCSP or CRL checks, and no client certificates. Certificate validation requires a readable CMOS UTC clock (QEMU provides one); without it HTTPS fails with a French error while HTTP still works. No JavaScript, CSS layout, images, cookies or forms. The stack assumes a single NIC and one request at a time.
+Limitations (by design, for now): HTTPS is **TLS 1.3 (preferred) and TLS 1.2 with RSA certificates, AES-128-GCM and X25519 only** — no ECDSA/Ed25519 certificates (ECDSA-only sites such as Wikipedia are refused with a French explanation), no P-256/P-384, no TLS 1.3 HelloRetryRequest (servers requiring a different key share fail cleanly), no 0-RTT/PSK/session resumption, OCSP or CRL checks, and no client certificates. Certificate validation uses the system clock (CMOS RTC at boot, NTP once synchronized); without a readable clock HTTPS fails with a French error while HTTP still works. No JavaScript, CSS layout, images, cookies or forms. The stack assumes a single NIC, one HTTP request at a time, and NTP shares DNS with HTTP (HTTP requests take priority).
 
 The kernel brings the NIC up during boot and starts DHCP immediately. The main loop pumps `NetStack::poll`, drains network logs and marks the desktop dirty when state changes, so DHCP usually finishes while the boot screen is still fading. When no e1000 is found, boot continues normally and logs `MINIDESIGNOS_NET_UNAVAILABLE`.
 
@@ -76,7 +77,9 @@ EXTRA_CMDLINE="selftest nettest=https://example.com/" \
   bash ./tools/make-iso.sh iso MiniDesignOS-nettest-https.iso
 ```
 
-For HTTPS the serial log also reports the verified handshake, for example `TLS : poignée de main réussie (TLS 1.2 · ECDHE-RSA-AES128-GCM-SHA256 · X25519 · SSL.com TLS RSA Root CA 2022)`, followed by the usual `HTTPS 200 : …` result line.
+For HTTPS the serial log also reports the verified handshake, for example `TLS : poignée de main réussie (TLS 1.3 · AES-128-GCM-SHA256 · X25519 · DigiCert Global Root G2)` or, for TLS 1.2 fallback, `TLS : poignée de main réussie (TLS 1.2 · ECDHE-RSA-AES128-GCM-SHA256 · X25519 · SSL.com TLS RSA Root CA 2022)`, followed by the usual `HTTPS 200 : …` result line.
+
+NTP uses the same QEMU user-mode NAT (UDP port 123) and starts automatically after DHCP. Pass `ntpserver=10.0.2.2` (or any host/IP) on the kernel cmdline to override `pool.ntp.org`; the desktop serial log then shows `NTP : heure synchronisée …` and `MINIDESIGNOS_NTP_OK`, and the menu-bar clock switches to the synchronized UTC time.
 
 ## Mouse
 
@@ -108,7 +111,7 @@ For HTTPS the serial log also reports the verified handshake, for example `TLS :
 | `Tab` / `Enter` | Navigate / activate controls inside apps |
 | `Arrows` | Move inside app controls (e.g. calculator grid) |
 
-Terminal commands: `aide`, `infos`, `reseau` (alias `ip`), `web [url]`, `apps`, `ouvrir <app>` (e.g. `ouvrir navigateur`), `calc <expr>`, `theme sombre|clair`, `accent vermillon|encre|prune|forêt` (legacy colour names are still accepted), `clavier azerty|qwerty`, `echo <texte>`, `tempo`, `effacer`, `quitter`, `eteindre`, `redemarrer`, `veille`.
+Terminal commands: `aide`, `infos`, `reseau` (alias `ip`), `heure` (aliases `time`, `date`), `ntp [sync|etat]`, `web [url]`, `apps`, `ouvrir <app>` (e.g. `ouvrir navigateur`), `calc <expr>`, `theme sombre|clair`, `accent vermillon|encre|prune|forêt` (legacy colour names are still accepted), `clavier azerty|qwerty`, `echo <texte>`, `tempo`, `effacer`, `quitter`, `eteindre`, `redemarrer`, `veille`.
 
 On AZERTY, digits are typed with `Shift` + the number row; `AltGr` gives symbols such as `@`, `#`, `[`, `]`, `{`, `}` and `€`. The numeric keypad always enters digits and operators.
 
@@ -125,7 +128,7 @@ On AZERTY, digits are typed with `Shift` + the number row; `AltGr` gives symbols
 │   ├── power.rs         # shutdown / restart / sleep screens (library)
 │   ├── selftest.rs      # in-kernel sanity checks
 │   ├── arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/mouse/serial/power/PCI/e1000/CMOS RTC
-│   ├── net/             # portable network stack, HTTP client / HTML reader, TLS 1.2 client, crypto, root store
+│   ├── net/             # portable network stack, HTTP client / HTML reader, TLS 1.3/1.2 client, SNTP client, crypto, root store
 │   ├── gfx/             # framebuffer canvas, Atelier theme, widgets, baked font atlas
 │   ├── apps/            # built-in apps (about, terminal, calculator, settings, browser)
 │   ├── input.rs         # PS/2 keyboard + mouse decoders, AZERTY/QWERTY layouts
@@ -165,7 +168,7 @@ On Windows, `make test` and `make kernel` work natively, while `make iso`, `make
 
 ## Self-test mode
 
-`make selftest-iso` builds `MiniDesignOS-selftest.iso`, which appends `selftest` to the boot cmdline (the second entry in `limine.conf` also does the same). It runs kernel sanity checks (including network stack checksums, HTTP/HTTPS URL parsing, the HTML reader and TLS primitives: SHA-256, X25519, AES-128-GCM and the embedded root count), renders the first frame, waits for the network to come online (or for no NIC / a 10 s grace period, extended to 30 s when `nettest=` is set so TLS handshakes fit under TCG), logs the markers below, and exits QEMU through `isa-debug-exit` (QEMU exit code `1` means success because the guest writes `0`).
+`make selftest-iso` builds `MiniDesignOS-selftest.iso`, which appends `selftest` to the boot cmdline (the second entry in `limine.conf` also does the same). It runs kernel sanity checks (including network stack checksums, HTTP/HTTPS URL parsing, the HTML reader, TLS primitives: SHA-256, X25519, AES-128-GCM, HKDF / TLS 1.3 key schedule labels, the embedded root count, and NTP packet/UTC formatting helpers), renders the first frame, waits for the network to come online (or for no NIC / a 10 s grace period, extended to 30 s when `nettest=` is set so TLS handshakes fit under TCG), logs the markers below, and exits QEMU through `isa-debug-exit` (QEMU exit code `1` means success because the guest writes `0`).
 
 Serial markers used by CI (each marker is the message of a structured log line, see [Serial logs](#serial-logs)):
 
@@ -182,7 +185,7 @@ Serial markers used by CI (each marker is the message of a structured log line, 
 - `MINIDESIGNOS_READY`
 - `MINIDESIGNOS_SELFTEST_DONE`
 
-CI runs QEMU with `-nic user,model=e1000`, so `MINIDESIGNOS_NIC_OK` and `MINIDESIGNOS_NET_OK` are expected there. With `nettest=<url>` the run also logs `MINIDESIGNOS_HTTP_OK` or `MINIDESIGNOS_HTTP_FAILED`/`TIMEOUT`. If DHCP does not finish before the grace period, `MINIDESIGNOS_NET_TIMEOUT` is logged.
+CI runs QEMU with `-nic user,model=e1000`, so `MINIDESIGNOS_NIC_OK` and `MINIDESIGNOS_NET_OK` are expected there. With `nettest=<url>` the run also logs `MINIDESIGNOS_HTTP_OK` or `MINIDESIGNOS_HTTP_FAILED`/`TIMEOUT`. If DHCP does not finish before the grace period, `MINIDESIGNOS_NET_TIMEOUT` is logged. A successful NTP synchronization additionally logs `MINIDESIGNOS_NTP_OK` (not required by CI because external NTP may be unreachable in the test environment).
 
 ## Serial logs
 
@@ -200,7 +203,7 @@ COM1 (`0x3F8`, 115200 baud, 8N1) receives a structured log by polling the UART w
 - **Module**: `boot`, `mm`, `cpu`, `gfx`, `input`, `wm`, `power`, `net`, `rtc`, `test`, `panic`.
 - Control characters are sanitized, `\n` becomes CRLF, and output is skipped when no UART answers at `0x3F8` so a missing serial port never stalls boot. The transmitter is drained before QEMU exit, power-off and reset.
 
-Every `MINIDESIGNOS_*` marker stays at the end of its line, so existing CI checks and scripts keep working. The boot sequence also records firmware, CPU brand, framebuffer geometry, memory/heap size, cmdline, theme/layout, self-test count and boot duration, and the `rtc` module logs the CMOS UTC clock read at boot. Power events log transition start/finish and sleep/wake source (keyboard or mouse with cursor position). Network logs cover NIC detection, MMIO mapping, DHCP steps and lease values, online address summary, DNS answers, HTTP/HTTPS requests/redirects, TLS handshake summaries (profile and trust anchor), results and errors.
+Every `MINIDESIGNOS_*` marker stays at the end of its line, so existing CI checks and scripts keep working. The boot sequence also records firmware, CPU brand, framebuffer geometry, memory/heap size, cmdline, theme/layout, self-test count and boot duration, and the `rtc` module logs the CMOS UTC clock read at boot. Power events log transition start/finish and sleep/wake source (keyboard or mouse with cursor position). Network logs cover NIC detection, MMIO mapping, DHCP steps and lease values, online address summary, DNS answers, NTP synchronization attempts/results (offset, delay, stratum) and errors, HTTP/HTTPS requests/redirects, TLS handshake summaries (negotiated profile and trust anchor), results and errors.
 
 Fatal errors include full diagnostics:
 
@@ -235,7 +238,8 @@ Versioning starts at **0.x.x.x** (no 1.0.0 until a stable release). PR flow: `ag
 - The calculator uses fixed-point integer math (no floating-point formatting dependency in the kernel path).
 - The font is pre-baked at build-tool time (`tools/gen_font.py`) from Inter (SIL OFL 1.1), keeping runtime simple.
 - The network core is `no_std`-compatible and hardware-independent (`NetDevice` trait), so host unit tests drive it with an in-memory mock NIC: DHCP handshake, ARP learning, ICMP echo, TCP checksums, HTTPS/TLS state transitions, redirect ephemeral-port rotation, URL parsing, chunked decoding and HTML extraction. The kernel passes a 2048-byte stack frame buffer to `NetDevice` and polls up to 32 RX frames per call.
-- TLS and crypto are likewise `no_std`, allocation-based and hardware-independent: the client is a byte-driven state machine (`feed_tcp` / `take_outgoing` / `take_plaintext`) so host tests replay complete handshakes (plain, extended master secret and RSA-PSS `ServerKeyExchange`) plus real certificate chains captured from example.com, github.com, google.com, microsoft.com, duckduckgo.com and mozilla.org. Client randomness and the ephemeral X25519 key are derived from a SHA-256 entropy pool mixed with RDTSC samples, MAC, RTC and PIT ticks. The trust store is a build-time snapshot of 112 root CAs (~119 KiB of length-prefixed DER).
+- TLS and crypto are likewise `no_std`, allocation-based and hardware-independent: the client is a byte-driven state machine (`feed_tcp` / `take_outgoing` / `take_plaintext`) so host tests replay complete handshakes (TLS 1.3, and TLS 1.2 plain / extended master secret / RSA-PSS `ServerKeyExchange`) plus real certificate chains captured from example.com, github.com, google.com, microsoft.com, duckduckgo.com and mozilla.org. Client randomness and the ephemeral X25519 key are derived from a SHA-256 entropy pool mixed with RDTSC samples, MAC, RTC and PIT ticks. The trust store is a build-time snapshot of 112 root CAs (~119 KiB of length-prefixed DER).
+- NTP is split the same way: `src/net/ntp.rs` contains pure SNTP packet validation and fixed-point offset/delay arithmetic (host-tested), while `NetStack` owns the UDP exchange, DNS sharing, retries and wall-clock update; the mock NIC tests drive a complete DNS → NTP → clock sync exchange as well as retry, timeout and DNS-priority cases.
 - PCI/MMIO setup maps the e1000 BAR with present+writable+PWT+PCD page-table entries in an unused PML4 slot rather than relying on the HHDM covering device memory. DMA ring/buffer addresses are computed as `virtual - HHDM offset`.
 - Power transitions render at ~25 fps for 2 seconds, then the kernel requests ACPI S5 soft-off (QEMU q35/Bochs/VirtualBox ports, `isa-debug-exit` fallback) or resets via the PS/2 controller pulse, the PCI reset control register and a triple-fault fallback. Restart in QEMU requires omitting `-no-reboot`, so `make qemu` reboots the ISO instead of exiting.
 - The kernel runs with the legacy 8259 PIC + PIT in uniprocessor mode and disables the local APIC so IRQ0/IRQ1/IRQ12 are delivered reliably under QEMU/TCG/WHPX.
@@ -243,7 +247,7 @@ Versioning starts at **0.x.x.x** (no 1.0.0 until a stable release). PR flow: `ag
 
 ## Roadmap (next)
 
-- TLS 1.3, ECDSA certificates and richer HTML/CSS reading (images, links between pages, tabs, bookmarks)
+- ECDSA certificates, TLS 1.3 HelloRetryRequest and richer HTML/CSS reading (images, links between pages, tabs, bookmarks)
 - Better text editing/cursor movement in the URL and terminal fields
 - More robust memory manager
 - Battery / storage drivers

@@ -12,7 +12,7 @@ use crate::gfx::widgets::{self, ButtonStyle, Widget};
 use crate::input::{KeyCode, KeyEvent, Layout, MouseButtons, MousePacket};
 use crate::net::{NetPhase, NetStack};
 use crate::power::PowerAction;
-use crate::util::{format_uptime, TextBuf};
+use crate::util::{format_uptime, format_utc_hm, TextBuf};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
@@ -1045,9 +1045,20 @@ impl Desktop {
         let layout_x = separator_x - 14 - font::text_width(layout_label, FontId::Tiny);
         canvas.draw_text(layout_label, layout_x, baseline_tiny, FontId::Tiny, t.text_muted);
 
+        let mut clock_buf = TextBuf::<16>::new();
+        let (clock_text, clock_color) = match self.net.current_unix(ticks) {
+            Some(unix) => {
+                let hm = format_utc_hm(unix, &mut clock_buf);
+                (alloc::format!("{} UTC", hm), t.text)
+            }
+            None => ("--:-- UTC".to_string(), t.text_muted),
+        };
+        let clock_x = layout_x - 14 - font::text_width(&clock_text, FontId::Small);
+        canvas.draw_text(&clock_text, clock_x, baseline_small, FontId::Small, clock_color);
+
         let mut buf = TextBuf::<32>::new();
         let uptime = format_uptime(ticks.saturating_sub(info.boot_ticks), &mut buf);
-        let up_x = layout_x - 14 - font::text_width(uptime, FontId::Small);
+        let up_x = clock_x - 14 - font::text_width(uptime, FontId::Small);
         canvas.draw_text(uptime, up_x, baseline_small, FontId::Small, t.text);
     }
 

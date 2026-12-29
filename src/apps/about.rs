@@ -6,7 +6,7 @@ use crate::gfx::theme::Theme;
 use crate::gfx::widgets::{ButtonStyle, Widget};
 use crate::input::{KeyCode, KeyEvent};
 use crate::net::{NetPhase, NetStack};
-use crate::util::{format_bytes, format_uptime, TextBuf};
+use crate::util::{format_bytes, format_uptime, format_utc_datetime, TextBuf};
 use crate::wm::{AppContext, Command, SystemInfo};
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -64,6 +64,18 @@ impl AboutApp {
                 }
             }
         };
+        let utc_time = match net.current_unix(ticks) {
+            Some(unix) => {
+                let mut dt = TextBuf::<32>::new();
+                alloc::format!("{} UTC", format_utc_datetime(unix, &mut dt))
+            }
+            None => "Indisponible".to_string(),
+        };
+        let ntp_row = alloc::format!(
+            "{} · {}",
+            net.ntp_status().state.label(),
+            net.ntp_server()
+        );
         let rows = [
             ("Version", info.version.to_string()),
             ("Build", info.build.to_string()),
@@ -73,6 +85,8 @@ impl AboutApp {
             ("Mémoire détectée", mem_str),
             ("Écran", screen.as_str().to_string()),
             ("Temps de session", uptime),
+            ("Heure UTC", utc_time),
+            ("NTP", ntp_row),
             ("Apparence", theme.mode.label().to_string()),
             ("Réseau", network),
         ];

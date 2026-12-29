@@ -17,16 +17,27 @@ fn ceilf(v: f32) -> f32 {
     let f = i as f32;
     if f < v { (i + 1) as f32 } else { f }
 }
+/// Hardware square root on x86_64 (`sqrtss`, baseline SSE2). The previous
+/// 12-iteration Newton loop ran for every rounded-edge pixel and made the
+/// software renderer crawl under QEMU/TCG.
+#[inline(always)]
 fn sqrtf(v: f32) -> f32 {
-    if v <= 0.0 { return 0.0; }
-    let mut x = v;
-    // Newton iterations
-    let mut i = 0;
-    while i < 12 {
-        x = 0.5 * (x + v / x);
-        i += 1;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+        unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(v.max(0.0)))) }
     }
-    x
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if v <= 0.0 { return 0.0; }
+        let mut x = v;
+        let mut i = 0;
+        while i < 12 {
+            x = 0.5 * (x + v / x);
+            i += 1;
+        }
+        x
+    }
 }
 fn absf(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
 
@@ -72,6 +83,20 @@ impl Rect {
 
     pub const fn center_y(self) -> i32 {
         self.y + self.h / 2
+    }
+
+    pub const fn intersect(self, other: Self) -> Self {
+        let x0 = if self.x > other.x { self.x } else { other.x };
+        let y0 = if self.y > other.y { self.y } else { other.y };
+        let x1 = if self.right() < other.right() { self.right() } else { other.right() };
+        let y1 = if self.bottom() < other.bottom() { self.bottom() } else { other.bottom() };
+        let w = x1 - x0;
+        let h = y1 - y0;
+        Self::new(x0, y0, if w > 0 { w } else { 0 }, if h > 0 { h } else { 0 })
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.w <= 0 || self.h <= 0
     }
 }
 
@@ -187,7 +212,116 @@ impl<'a> Canvas<'a> {
         self.pixels.fill(packed);
     }
 
-    /// Smooth vertical gradient across the full canvas.
+    /// Alpha-blend a pixel already known to be inside the current clip.
+    #[inline(always)]
+    fn blend_unclipped(&mut self, x: i32, y: i32, color: Rgb, alpha: u8) {
+        if alpha == 0 || self.global_alpha == 0 {
+            return;
+        }
+        let alpha = ((alpha as u16 * self.global_alpha as u16 + 127) / 255) as u8;
+        if alpha == 0 {
+            return;
+        }
+        let idx = (y as usize) * (self.stride as usize) + (x as usize);
+        let dst = self.pixels[idx];
+        let out = if alpha >= 255 {
+            color.pack(self.red_shift, self.green_shift, self.blue_shift)
+        } else {
+            let a = alpha as u16;
+            let inv = 255 - a;
+            let r = ((color.r as u16 * a + ((dst >> self.red_shift) & 0xff) as u16 * inv + 127) / 255) as u32;
+            let g = ((color.g as u16 * a + ((dst >> self.green_shift) & 0xff) as u16 * inv + 127) / 255) as u32;
+            let b = ((color.b as u16 * a + ((dst >> self.blue_shift) & 0xff) as u16 * inv + 127) / 255) as u32;
+            (r << self.red_shift) | (g << self.green_shift) | (b << self.blue_shift)
+        };
+        self.pixels[idx] = out;
+    }
+
+    /// One corner tile of a filled rounded rectangle. Only the `r x r`
+    /// corner needs the signed-distance evaluation; the rest of the shape is
+    /// drawn with fast rectangular spans.
+    fn fill_round_corner(
+        &mut self,
+        tx0: i32,
+        tx1: i32,
+        ty0: i32,
+        ty1: i32,
+        cx: f32,
+        cy: f32,
+        half_w: f32,
+        half_h: f32,
+        r: f32,
+        color: Rgb,
+        alpha: u8,
+    ) {
+        let x0 = clamp(tx0, self.clip.x, self.clip.right());
+        let y0 = clamp(ty0, self.clip.y, self.clip.bottom());
+        let x1 = clamp(tx1, self.clip.x, self.clip.right());
+        let y1 = clamp(ty1, self.clip.y, self.clip.bottom());
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            let dy = ((py as f32 + 0.5) - cy).abs() - half_h;
+            let oy = dy.max(0.0);
+            for px in x0..x1 {
+                let dx = ((px as f32 + 0.5) - cx).abs() - half_w;
+                let dist = if dx > 0.0 || dy > 0.0 {
+                    let ox = dx.max(0.0);
+                    sqrtf(ox * ox + oy * oy) + dx.max(dy).min(0.0) - r
+                } else {
+                    dx.max(dy) - r
+                };
+                let cov = clampf((0.5 - dist) * 255.0, 0.0, 255.0) as u8;
+                if cov > 0 {
+                    let a = ((cov as u16 * alpha as u16 + 127) / 255) as u8;
+                    self.blend_unclipped(px, py, color, a);
+                }
+            }
+        }
+    }
+
+    /// One corner tile of a rounded-rectangle outline.
+    fn stroke_round_corner(
+        &mut self,
+        tx0: i32,
+        tx1: i32,
+        ty0: i32,
+        ty1: i32,
+        cx: f32,
+        cy: f32,
+        half_w: f32,
+        half_h: f32,
+        r: f32,
+        half_t: f32,
+        color: Rgb,
+    ) {
+        let x0 = clamp(tx0, self.clip.x, self.clip.right());
+        let y0 = clamp(ty0, self.clip.y, self.clip.bottom());
+        let x1 = clamp(tx1, self.clip.x, self.clip.right());
+        let y1 = clamp(ty1, self.clip.y, self.clip.bottom());
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            let dy = ((py as f32 + 0.5) - cy).abs() - half_h;
+            let oy = dy.max(0.0);
+            for px in x0..x1 {
+                let dx = ((px as f32 + 0.5) - cx).abs() - half_w;
+                let dist = if dx > 0.0 || dy > 0.0 {
+                    let ox = dx.max(0.0);
+                    sqrtf(ox * ox + oy * oy) + dx.max(dy).min(0.0) - r
+                } else {
+                    dx.max(dy) - r
+                };
+                let cov = clampf((half_t + 0.5 - absf(dist)) * 255.0, 0.0, 255.0) as u8;
+                if cov > 0 {
+                    self.blend_unclipped(px, py, color, cov);
+                }
+            }
+        }
+    }
+
     pub fn vertical_gradient(&mut self, top: Rgb, bottom: Rgb) {
         let h = self.height.max(1) as u16;
         for y in 0..self.height {
@@ -212,36 +346,29 @@ impl<'a> Canvas<'a> {
         color: Rgb,
         alpha: u8,
     ) {
-        if w <= 0 || h <= 0 || alpha == 0 {
+        if w <= 0 || h <= 0 || alpha == 0 || self.global_alpha == 0 {
             return;
         }
-        let r = radius.min(w / 2).min(h / 2).max(0) as f32;
+        let ri = radius.min(w / 2).min(h / 2).max(0);
+        if ri == 0 {
+            self.fill_rect_alpha(x, y, w, h, color, alpha);
+            return;
+        }
+        let r = ri as f32;
         let cx = x as f32 + w as f32 / 2.0;
         let cy = y as f32 + h as f32 / 2.0;
         let half_w = w as f32 / 2.0 - r;
         let half_h = h as f32 / 2.0 - r;
-        let x0 = clamp(x, self.clip.x, self.clip.right());
-        let y0 = clamp(y, self.clip.y, self.clip.bottom());
-        let x1 = clamp(x + w, self.clip.x, self.clip.right());
-        let y1 = clamp(y + h, self.clip.y, self.clip.bottom());
-        for py in y0..y1 {
-            let dy = ((py as f32 + 0.5) - cy).abs() - half_h;
-            for px in x0..x1 {
-                let dx = ((px as f32 + 0.5) - cx).abs() - half_w;
-                let dist = if dx > 0.0 || dy > 0.0 {
-                    let ox = dx.max(0.0);
-                    let oy = dy.max(0.0);
-                    sqrtf(ox * ox + oy * oy) + dx.max(dy).min(0.0) - r
-                } else {
-                    dx.max(dy) - r
-                };
-                let coverage = clampf((0.5 - dist) * 255.0, 0.0, 255.0) as u8;
-                if coverage > 0 {
-                    let a = ((coverage as u16 * alpha as u16 + 127) / 255) as u8;
-                    self.blend(px, py, color, a);
-                }
-            }
-        }
+
+        // Fast rectangular spans cover the whole interior; only the four
+        // r x r corner tiles need signed-distance anti-aliasing.
+        self.fill_rect_alpha(x, y + ri, w, h - 2 * ri, color, alpha);
+        self.fill_rect_alpha(x + ri, y, w - 2 * ri, ri, color, alpha);
+        self.fill_rect_alpha(x + ri, y + h - ri, w - 2 * ri, ri, color, alpha);
+        self.fill_round_corner(x, x + ri, y, y + ri, cx, cy, half_w, half_h, r, color, alpha);
+        self.fill_round_corner(x + w - ri, x + w, y, y + ri, cx, cy, half_w, half_h, r, color, alpha);
+        self.fill_round_corner(x, x + ri, y + h - ri, y + h, cx, cy, half_w, half_h, r, color, alpha);
+        self.fill_round_corner(x + w - ri, x + w, y + h - ri, y + h, cx, cy, half_w, half_h, r, color, alpha);
     }
 
     /// Anti-aliased rounded rectangle outline.
@@ -255,34 +382,50 @@ impl<'a> Canvas<'a> {
         thickness: f32,
         color: Rgb,
     ) {
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || thickness <= 0.0 || self.global_alpha == 0 {
             return;
         }
-        let r = radius.min(w / 2).min(h / 2).max(0) as f32;
+        let ri = radius.min(w / 2).min(h / 2).max(0);
+        let r = ri as f32;
         let cx = x as f32 + w as f32 / 2.0;
         let cy = y as f32 + h as f32 / 2.0;
         let half_w = w as f32 / 2.0 - r;
         let half_h = h as f32 / 2.0 - r;
-        let pad = ceilf(thickness / 2.0 + 2.0) as i32;
-        let x0 = clamp(x - pad, self.clip.x, self.clip.right());
-        let y0 = clamp(y - pad, self.clip.y, self.clip.bottom());
-        let x1 = clamp(x + w + pad, self.clip.x, self.clip.right());
-        let y1 = clamp(y + h + pad, self.clip.y, self.clip.bottom());
-        for py in y0..y1 {
-            let dy = ((py as f32 + 0.5) - cy).abs() - half_h;
-            for px in x0..x1 {
-                let dx = ((px as f32 + 0.5) - cx).abs() - half_w;
-                let dist = if dx > 0.0 || dy > 0.0 {
-                    sqrtf(dx.max(0.0)*dx.max(0.0) + dy.max(0.0)*dy.max(0.0)) + dx.max(dy).min(0.0) - r
-                } else {
-                    dx.max(dy) - r
-                };
-                let cov = clampf((thickness / 2.0 + 0.5 - absf(dist)) * 255.0, 0.0, 255.0) as u8;
-                if cov > 0 {
-                    self.blend(px, py, color, cov);
-                }
+        let half_t = thickness / 2.0;
+        let pad = ceilf(half_t + 2.0) as i32;
+
+        // Straight edges are axis-aligned: evaluate coverage per row/column
+        // and fill spans instead of running the SDF over whole bands.
+        for py in (y - pad)..(y + pad + 1) {
+            let d = absf((py as f32 + 0.5) - y as f32);
+            let cov = clampf((half_t + 0.5 - d) * 255.0, 0.0, 255.0) as u8;
+            if cov > 0 {
+                self.fill_rect_alpha(x + ri, py, w - 2 * ri, 1, color, cov);
+            }
+            let d = absf((py as f32 + 0.5) - (y + h) as f32);
+            let cov = clampf((half_t + 0.5 - d) * 255.0, 0.0, 255.0) as u8;
+            if cov > 0 {
+                self.fill_rect_alpha(x + ri, py, w - 2 * ri, 1, color, cov);
             }
         }
+        for px in (x - pad)..(x + pad + 1) {
+            let d = absf((px as f32 + 0.5) - x as f32);
+            let cov = clampf((half_t + 0.5 - d) * 255.0, 0.0, 255.0) as u8;
+            if cov > 0 {
+                self.fill_rect_alpha(px, y + ri, 1, h - 2 * ri, color, cov);
+            }
+            let d = absf((px as f32 + 0.5) - (x + w) as f32);
+            let cov = clampf((half_t + 0.5 - d) * 255.0, 0.0, 255.0) as u8;
+            if cov > 0 {
+                self.fill_rect_alpha(px, y + ri, 1, h - 2 * ri, color, cov);
+            }
+        }
+
+        // Only the four corner tiles need the rounded SDF.
+        self.stroke_round_corner(x - pad, x + ri, y - pad, y + ri, cx, cy, half_w, half_h, r, half_t, color);
+        self.stroke_round_corner(x + w - ri, x + w + pad, y - pad, y + ri, cx, cy, half_w, half_h, r, half_t, color);
+        self.stroke_round_corner(x - pad, x + ri, y + h - ri, y + h + pad, cx, cy, half_w, half_h, r, half_t, color);
+        self.stroke_round_corner(x + w - ri, x + w + pad, y + h - ri, y + h + pad, cx, cy, half_w, half_h, r, half_t, color);
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgb) {
@@ -305,7 +448,7 @@ impl<'a> Canvas<'a> {
                 let cov = clampf((0.5 - dist) * 255.0, 0.0, 255.0) as u8;
                 if cov > 0 {
                     let a = ((cov as u16 * alpha as u16 + 127) / 255) as u8;
-                    self.blend(px, py, color, a);
+                    self.blend_unclipped(px, py, color, a);
                 }
             }
         }
@@ -335,7 +478,7 @@ impl<'a> Canvas<'a> {
                 let dist = sqrtf(dx * dx + dy * dy) - r;
                 let cov = clampf((0.5 - dist) * 255.0, 0.0, 255.0) as u8;
                 if cov > 0 {
-                    self.blend(px, py, color, cov);
+                    self.blend_unclipped(px, py, color, cov);
                 }
             }
         }
@@ -347,15 +490,22 @@ impl<'a> Canvas<'a> {
         let y0 = clamp(floorf(cy - radius) as i32, self.clip.y, self.clip.bottom());
         let x1 = clamp(ceilf(cx + radius) as i32, self.clip.x, self.clip.right());
         let y1 = clamp(ceilf(cy + radius) as i32, self.clip.y, self.clip.bottom());
+        let r2 = radius * radius;
+        let inv_r = 1.0 / radius.max(0.001);
         for py in y0..y1 {
             let dy = py as f32 + 0.5 - cy;
+            let dy2 = dy * dy;
             for px in x0..x1 {
                 let dx = px as f32 + 0.5 - cx;
-                let d = sqrtf(dx * dx + dy * dy) / radius;
-                if d < 1.0 {
-                    let falloff = (1.0 - d) * (1.0 - d);
-                    let a = (falloff * max_alpha as f32) as u8;
-                    self.blend(px, py, color, a);
+                let d2 = dx * dx + dy2;
+                if d2 >= r2 {
+                    continue;
+                }
+                let d = sqrtf(d2) * inv_r;
+                let falloff = (1.0 - d) * (1.0 - d);
+                let a = (falloff * max_alpha as f32) as u8;
+                if a > 0 {
+                    self.blend_unclipped(px, py, color, a);
                 }
             }
         }
@@ -544,5 +694,20 @@ mod tests {
         assert_ne!(c.pixels[2 * 32 + 16], 0);
         assert_eq!(c.pixels[2 * 32 + 2], 0);
         assert_ne!(c.pixels[5 * 32 + 5], 0, "stroke must round the corner");
+        assert_eq!(c.pixels[16 * 32 + 16], 0, "stroke interior stays empty");
+    }
+
+    #[test]
+    fn rounded_fill_respects_clip_and_fills_spans() {
+        let buf: &'static mut [u32] = Box::leak(vec![0u32; 32 * 32].into_boxed_slice());
+        let mut c = Canvas::new(buf, 32, 32, 32, 16, 8, 0);
+        c.set_clip(Rect::new(6, 6, 20, 20));
+        c.fill_rounded_rect(0, 0, 32, 32, 10, Rgb::hex(0x123456));
+        assert_eq!(c.pixels[5 * 32 + 5], 0);
+        assert_eq!(c.pixels[6 * 32 + 6], 0x00123456);
+        assert_eq!(c.pixels[16 * 32 + 16], 0x00123456);
+        assert_eq!(c.pixels[25 * 32 + 25], 0x00123456);
+        assert_eq!(c.pixels[26 * 32 + 26], 0);
+        assert_eq!(Rect::new(6, 6, 20, 20).intersect(Rect::new(10, 10, 20, 20)), Rect::new(10, 10, 16, 16));
     }
 }

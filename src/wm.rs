@@ -47,7 +47,10 @@ impl Default for SystemInfo {
     fn default() -> Self {
         Self {
             version: crate::version(),
-            build: concat!("v", env!("CARGO_PKG_VERSION"), ".0-base"),
+            // `VERSION` is the single source of truth (4-part pre-1.0 scheme).
+            build: alloc::boxed::Box::leak(
+                alloc::format!("v{}-base", crate::version()).into_boxed_str(),
+            ),
             cpu: "x86_64",
             firmware: "BIOS",
             memory_total: 0,
@@ -113,6 +116,48 @@ fn clamp_to_work_area(mut r: Rect, screen_w: i32, screen_h: i32) -> Rect {
     let bottom = (screen_h - r.h - 4).max(top);
     r.y = r.y.clamp(top, bottom);
     r
+}
+
+/// Soft drop shadow without blending the large hidden area underneath the
+/// window. Only the right, bottom and top-left rounded-corner strips can show
+/// outside the opaque surface drawn on top, so each clipped SDF pass touches
+/// a few thousand pixels instead of the whole window rectangle.
+fn draw_soft_shadow(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    radius: i32,
+    layers: &[(i32, i32, u8)],
+    color: Rgb,
+) {
+    let saved = canvas.clip;
+    let split_x = (r.right() - radius).max(r.x);
+    for &(offset, extra_y, alpha) in layers {
+        let sx = r.x + offset;
+        let sy = r.y + offset + extra_y;
+        let sw = r.w;
+        let sh = r.h;
+
+        // Right band, including the top-right and bottom-right corner cutouts.
+        let right = saved.intersect(Rect::new(split_x, sy, sx + sw - split_x, sh));
+        if !right.is_empty() {
+            canvas.clip = right;
+            canvas.fill_rounded_rect_alpha(sx, sy, sw, sh, radius, color, alpha);
+        }
+        // Bottom band, left of the right band to avoid double blending.
+        let by = (r.bottom() - radius).max(sy);
+        let bottom = saved.intersect(Rect::new(sx, by, split_x - sx, sy + sh - by));
+        if !bottom.is_empty() {
+            canvas.clip = bottom;
+            canvas.fill_rounded_rect_alpha(sx, sy, sw, sh, radius, color, alpha);
+        }
+        // Small crescent visible through the window's top-left rounded corner.
+        let tl = saved.intersect(Rect::new(sx, sy, r.x + radius - sx, r.y + radius - sy));
+        if !tl.is_empty() {
+            canvas.clip = tl;
+            canvas.fill_rounded_rect_alpha(sx, sy, sw, sh, radius, color, alpha);
+        }
+    }
+    canvas.clip = saved;
 }
 
 /// Active window drag: cursor offset from the window's top-left corner.
@@ -744,14 +789,14 @@ impl Desktop {
         let r = win.rect;
         let radius = WINDOW_RADIUS;
 
-        // Layered soft shadow.
+        // Layered soft shadow, clipped to the visible strips around the window.
         let shadow_alpha = if t.mode == ThemeMode::Dark { 90 } else { 34 };
-        for (offset, alpha) in [(14, 12), (9, 22), (5, 34)] {
-            canvas.fill_rounded_rect_alpha(
-                r.x + offset, r.y + offset + 2, r.w, r.h, radius,
-                t.shadow, ((alpha * shadow_alpha) / 100) as u8,
-            );
-        }
+        let layers = [
+            (14, 2, ((12 * shadow_alpha) / 100) as u8),
+            (9, 2, ((22 * shadow_alpha) / 100) as u8),
+            (5, 2, ((34 * shadow_alpha) / 100) as u8),
+        ];
+        draw_soft_shadow(canvas, r, radius, &layers, t.shadow);
 
         // Outer surface, then titlebar with rounded top corners only: draw a
         // taller rounded rect and restore the surface underneath the titlebar.
@@ -808,9 +853,8 @@ impl Desktop {
         let row_h = LAUNCHER_ROW_H;
         // Header + one row per item + bottom padding.
         let h = LAUNCHER_HEADER_H + MENU_ITEMS.len() as i32 * row_h + LAUNCHER_PAD;
-        for (offset, alpha) in [(12, 12), (7, 26)] {
-            canvas.fill_rounded_rect_alpha(x + offset, y + offset, w, h, 12, t.shadow, alpha);
-        }
+        let base = Rect::new(x, y, w, h);
+        draw_soft_shadow(canvas, base, 12, &[(12, 0, 12), (7, 0, 26)], t.shadow);
         canvas.fill_rounded_rect(x, y, w, h, 12, t.surface);
         canvas.stroke_rounded_rect(x, y, w, h, 12, 1.0, t.border);
 
@@ -842,26 +886,29 @@ impl Desktop {
 
     /// Draw the mouse pointer on top of everything, with a soft outline + shadow.
     fn render_cursor(&self, canvas: &mut Canvas<'_>) {
+        // Solid white arrowhead + diagonal tail. Every pixel inside the
+        // silhouette is filled; the dark outline and soft shadow are derived
+        // from this mask below so the pointer stays crisp at 1x.
         const FILL: [&str; 19] = [
             "F...........",
             "FF..........",
-            "F.F.........",
-            "F..F........",
-            "F...F.......",
-            "F....F......",
-            "F.....F.....",
-            "F......F....",
-            "F.......F...",
-            "F........F..",
-            "F.........F.",
-            "F..........F",
-            "F.....FFFFFF",
-            "F..F..F.....",
-            "F.F.F..F....",
-            "FF...F..F...",
-            "F.....F..F..",
-            ".......F..F.",
-            "........FF..",
+            "FFF.........",
+            "FFFF........",
+            "FFFFF.......",
+            "FFFFFF......",
+            "FFFFFFF.....",
+            "FFFFFFFF....",
+            "FFFFFFFFF...",
+            "FFFFFFFFFF..",
+            "FFFFFFFFFFF.",
+            "FFFFFFF.....",
+            "FFF..FFF....",
+            "FF...FFF....",
+            "F....FFFF...",
+            "......FFF...",
+            "......FFFF..",
+            ".......FFF..",
+            ".......FF...",
         ];
         let is_fill = |col: i32, row: i32| -> bool {
             if row < 0 || row >= FILL.len() as i32 || col < 0 || col >= 12 {

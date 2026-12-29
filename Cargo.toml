@@ -1,6 +1,6 @@
 [package]
 name = "minidesignos"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["MiniDesignOS Contributors"]
 description = "A tiny, design-first x86_64 operating system with a homemade kernel"
@@ -18,7 +18,7 @@ test = false
 bench = false
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"

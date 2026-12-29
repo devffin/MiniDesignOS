@@ -1,6 +1,6 @@
-//! Navigateur — a small HTTP reader built on the kernel's portable network
-//! stack. It accepts `http://` URLs (or bare host names), follows simple
-//! redirects and renders HTML as a readable typographic column.
+//! Navigateur — a small web reader built on the kernel's portable network
+//! stack. It accepts `http://` and `https://` URLs (or bare host names),
+//! follows simple redirects and renders HTML as a readable typographic column.
 
 use crate::gfx::canvas::Rect;
 use crate::gfx::font::FontId;
@@ -16,7 +16,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-const QUICK_URL: &str = "http://example.com/";
+const QUICK_URL: &str = "https://example.com/";
 const PAGE_MARGIN: i32 = 16;
 
 pub struct BrowserApp {
@@ -96,7 +96,7 @@ impl BrowserApp {
             id: 1,
             text: self.input.borrow().clone(),
             rect: Rect::new(x, top, w - go_w - gap, field_h),
-            placeholder: "http://exemple.fr".to_string(),
+            placeholder: "https://exemple.fr".to_string(),
         });
         out.push(Widget::Button {
             id: 2,
@@ -202,10 +202,14 @@ impl BrowserApp {
                 &mut y,
                 &mut total_h,
                 format!(
-                    "{} · {} octets reçus{}",
+                    "{} · {} octets reçus{}{}",
                     http.url,
                     http.received,
-                    if http.truncated_body { " · tronqué" } else { "" }
+                    if http.truncated_body { " · tronqué" } else { "" },
+                    match &http.tls_summary {
+                        Some(summary) => format!(" · {}", summary),
+                        None => String::new(),
+                    }
                 ),
                 FontId::Tiny,
                 true,
@@ -238,6 +242,7 @@ impl BrowserApp {
             let heading = match http.state {
                 HttpState::Resolving => "Résolution du nom…",
                 HttpState::Connecting => "Connexion au serveur…",
+                HttpState::Securing => "Négociation TLS…",
                 _ => "Lecture de la réponse…",
             };
             push_wrapped(
@@ -318,7 +323,7 @@ impl BrowserApp {
                 &mut out,
                 &mut y,
                 &mut total_h,
-                "Saisissez une adresse HTTP puis validez avec Entrée ou « Aller ». MiniDesignOS affiche les pages en texte lisible : titres, paragraphes, listes et citations.".to_string(),
+                "Saisissez une adresse HTTP ou HTTPS puis validez avec Entrée ou « Aller ». MiniDesignOS affiche les pages en texte lisible : titres, paragraphes, listes et citations.".to_string(),
                 FontId::Body,
                 false,
                 23,
@@ -328,7 +333,7 @@ impl BrowserApp {
                 &mut out,
                 &mut y,
                 &mut total_h,
-                "HTTP uniquement · HTTPS et JavaScript ne sont pas pris en charge.".to_string(),
+                "HTTPS : TLS 1.2 · RSA · X25519 · certificats vérifiés. JavaScript et CSS ne sont pas pris en charge.".to_string(),
                 FontId::Small,
                 true,
                 19,

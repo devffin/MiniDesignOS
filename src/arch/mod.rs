@@ -7,3 +7,4 @@ pub mod pci;
 pub mod pic;
 pub mod port;
 pub mod power;
+pub mod rtc;

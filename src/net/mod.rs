@@ -2,7 +2,9 @@
 //! small HTTP/1.0 client. The stack is polled from the kernel main loop and
 //! talks to hardware through the portable [`NetDevice`] trait.
 
+pub mod crypto;
 pub mod http;
+pub mod tls;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -12,9 +14,11 @@ use core::fmt::Write as _;
 use crate::util::TextBuf;
 
 use http::{
-    find_header_end, parse_page, parse_response_head, parse_url, resolve_location, HttpSession,
-    HttpState, ParsedUrl, MAX_BODY_BYTES, MAX_REDIRECT_COUNT,
+    find_header_end, parse_ipv4, parse_page, parse_response_head, parse_url, resolve_location,
+    HttpSession, HttpState, ParsedUrl, MAX_BODY_BYTES, MAX_REDIRECT_COUNT,
 };
+use tls::{TlsClient, TLS_PROFILE};
+use crypto::sha2::Sha256;
 
 const ETH_HEADER_LEN: usize = 14;
 const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -241,6 +245,14 @@ pub struct NetStack {
     /// learn neighbor entries from IPv4 traffic.
     recent_src_mac: Option<MacAddr>,
     pub http: HttpSession,
+    /// TLS client session for the current HTTPS request.
+    tls: TlsClient,
+    tls_request_sent: bool,
+    /// Entropy pool mixed by the kernel (timing samples) for TLS randomness.
+    entropy_pool: [u8; 32],
+    entropy_counter: u64,
+    /// Current UTC time from the RTC, used to validate certificates.
+    wall_clock_unix: Option<u64>,
     logs: Vec<NetLogLine>,
     pub rx_frames: u64,
     pub tx_frames: u64,
@@ -254,6 +266,10 @@ impl Default for NetStack {
 
 impl NetStack {
     pub fn new() -> Self {
+        let mut entropy_pool = [0u8; 32];
+        for (i, byte) in entropy_pool.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
         Self {
             mac: MacAddr::ZERO,
             present: false,
@@ -277,10 +293,55 @@ impl NetStack {
             tcp: TcpConn::new(),
             recent_src_mac: None,
             http: HttpSession::new(),
+            tls: TlsClient::new(),
+            tls_request_sent: false,
+            entropy_pool,
+            entropy_counter: 0,
+            wall_clock_unix: None,
             logs: Vec::new(),
             rx_frames: 0,
             tx_frames: 0,
         }
+    }
+
+    /// Set the current UTC time (seconds since the Unix epoch) for TLS
+    /// certificate validity checks.
+    pub fn set_wall_clock(&mut self, unix_secs: u64) {
+        self.wall_clock_unix = Some(unix_secs);
+    }
+
+    /// Mix timing/hardware samples into the entropy pool used to derive TLS
+    /// client randoms and ephemeral X25519 keys.
+    pub fn mix_entropy(&mut self, sample: &[u8]) {
+        let mut h = Sha256::new();
+        h.update(&self.entropy_pool);
+        h.update(sample);
+        h.update(&self.entropy_counter.to_le_bytes());
+        self.entropy_counter = self.entropy_counter.wrapping_add(1);
+        self.entropy_pool = h.finalize();
+    }
+
+    fn derive_entropy(&mut self, ticks: u64) -> [u8; 64] {
+        self.entropy_counter = self.entropy_counter.wrapping_add(1);
+        let mut h = Sha256::new();
+        h.update(&self.entropy_pool);
+        h.update(&self.entropy_counter.to_le_bytes());
+        h.update(&ticks.to_le_bytes());
+        let first = h.finalize();
+        let mut h2 = Sha256::new();
+        h2.update(&first);
+        h2.update(&self.entropy_pool);
+        h2.update(b"MiniDesignOS TLS entropy");
+        let second = h2.finalize();
+        let mut out = [0u8; 64];
+        out[..32].copy_from_slice(&first);
+        out[32..].copy_from_slice(&second);
+        let mut h3 = Sha256::new();
+        h3.update(&second);
+        h3.update(&first);
+        h3.update(&self.entropy_counter.to_le_bytes());
+        self.entropy_pool = h3.finalize();
+        out
     }
 
     /// Inform the stack that a supported NIC with this MAC is present. DHCP
@@ -1116,7 +1177,7 @@ impl NetStack {
                         let n = payload_len as u32;
                         self.tcp.rcv_nxt = self.tcp.rcv_nxt.wrapping_add(n);
                         accepted = true;
-                        self.http_on_data(payload, ticks);
+                        self.http_on_tcp_payload(payload, ticks, dev);
                         if self.http.state != HttpState::Done && self.http.state != HttpState::Failed {
                             let _ = self.tcp_send_ack(dev);
                         }
@@ -1165,6 +1226,8 @@ impl NetStack {
         self.dns_packet_sent = false;
         self.dns_answer = None;
         self.tcp = TcpConn::new();
+        self.tls = TlsClient::new();
+        self.tls_request_sent = false;
         self.http.url = input.trim().to_string();
 
         if self.phase != NetPhase::Online {
@@ -1182,6 +1245,7 @@ impl NetStack {
                 self.http.host = parsed.host.clone();
                 self.http.port = parsed.port;
                 self.http.path = parsed.path.clone();
+                self.http.tls = parsed.tls;
                 self.http.resolved_ip = parsed.ipv4;
                 self.http.state = if parsed.ipv4.is_some() {
                     HttpState::Connecting
@@ -1212,6 +1276,11 @@ impl NetStack {
         match self.http.state {
             HttpState::Resolving => self.poll_http_resolving(ticks, dev),
             HttpState::Connecting => self.poll_http_connecting(ticks, dev),
+            HttpState::Securing => {
+                if ticks.saturating_sub(self.http.last_activity_tick) > HTTP_IDLE_TICKS {
+                    self.http_fail(ticks, "TLS : le serveur ne répond plus");
+                }
+            }
             HttpState::Receiving => {
                 if ticks.saturating_sub(self.http.last_activity_tick) > HTTP_IDLE_TICKS {
                     self.http_fail(ticks, "Le serveur ne répond plus");
@@ -1304,33 +1373,123 @@ impl NetStack {
         }
     }
 
-    fn start_http_request(&mut self, dev: &mut dyn NetDevice, ticks: u64) {
-        if self.http.state == HttpState::Done || self.http.state == HttpState::Failed {
-            return;
-        }
-        let host_header = if self.http.port == 80 {
+    fn http_request_bytes(&self) -> String {
+        let default_port = if self.http.tls { 443 } else { 80 };
+        let host_header = if self.http.port == default_port {
             self.http.host.clone()
         } else {
             format!("{}:{}", self.http.host, self.http.port)
         };
-        let request = format!(
+        format!(
             "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: MiniDesignOS/{}\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.5\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
             self.http.path,
             host_header,
             crate::version()
-        );
+        )
+    }
+
+    fn tcp_send_stream(&mut self, dev: &mut dyn NetDevice, data: &[u8]) -> bool {
+        for chunk in data.chunks(1400) {
+            let seq = self.tcp.snd_nxt;
+            let ack = self.tcp.rcv_nxt;
+            if !self.send_tcp_raw(dev, 0x18, seq, ack, chunk) {
+                return false;
+            }
+            self.tcp.snd_nxt = self.tcp.snd_nxt.wrapping_add(chunk.len() as u32);
+        }
+        true
+    }
+
+    fn send_tls_outgoing(&mut self, dev: &mut dyn NetDevice) -> bool {
+        let outgoing = self.tls.take_outgoing();
+        if outgoing.is_empty() {
+            return true;
+        }
+        self.tcp_send_stream(dev, &outgoing)
+    }
+
+    fn start_http_request(&mut self, dev: &mut dyn NetDevice, ticks: u64) {
+        if self.http.state == HttpState::Done || self.http.state == HttpState::Failed {
+            return;
+        }
         self.http.last_activity_tick = ticks;
         self.tcp.last_sent = ticks;
-        let seq = self.tcp.snd_nxt;
-        let ack = self.tcp.rcv_nxt;
-        let ok = self.send_tcp_raw(dev, 0x18, seq, ack, request.as_bytes());
-        if !ok {
+        if self.http.tls {
+            let Some(now) = self.wall_clock_unix else {
+                self.http_fail(ticks, "Horloge système indisponible pour vérifier le certificat HTTPS");
+                return;
+            };
+            let entropy = self.derive_entropy(ticks);
+            let is_ip = parse_ipv4(&self.http.host).is_some();
+            self.tls.start(&self.http.host, is_ip, now, &entropy);
+            self.tls_request_sent = false;
+            self.http.tls_summary = None;
+            self.http.state = HttpState::Securing;
+            if !self.send_tls_outgoing(dev) {
+                self.http_fail(ticks, "Impossible d’envoyer le ClientHello TLS");
+            }
+            return;
+        }
+        let request = self.http_request_bytes();
+        if !self.tcp_send_stream(dev, request.as_bytes()) {
             self.http_fail(ticks, "Impossible d’envoyer la requête HTTP");
             return;
         }
-        self.tcp.snd_nxt = self.tcp.snd_nxt.wrapping_add(request.len() as u32);
         self.http.state = HttpState::Receiving;
         self.http.last_activity_tick = ticks;
+    }
+
+    /// TCP payload handler: feeds the TLS record layer for HTTPS requests and
+    /// forwards decrypted/plain bytes to the HTTP parser.
+    fn http_on_tcp_payload(&mut self, data: &[u8], ticks: u64, dev: &mut dyn NetDevice) {
+        if !self.http.tls {
+            self.http_on_data(data, ticks);
+            return;
+        }
+        self.http.last_activity_tick = ticks;
+        self.tls.feed_tcp(data);
+        if !self.send_tls_outgoing(dev) && !self.tls.is_failed() {
+            self.http_fail(ticks, "Impossible d’envoyer les données TLS");
+            return;
+        }
+        if self.tls.is_failed() {
+            let msg = self
+                .tls
+                .error()
+                .unwrap_or("Erreur TLS inconnue")
+                .to_string();
+            self.http_fail(ticks, &msg);
+            return;
+        }
+        if self.tls.is_established() && !self.tls_request_sent {
+            let summary = match self.tls.verified_chain() {
+                Some(chain) if !chain.anchor_cn.is_empty() => {
+                    format!("{} · {}", TLS_PROFILE, chain.anchor_cn)
+                }
+                _ => TLS_PROFILE.to_string(),
+            };
+            let request = self.http_request_bytes();
+            if let Err(err) = self.tls.queue_application(request.as_bytes()) {
+                self.http_fail(ticks, &err);
+                return;
+            }
+            if !self.send_tls_outgoing(dev) {
+                self.http_fail(ticks, "Impossible d’envoyer la requête HTTPS");
+                return;
+            }
+            self.http.tls_summary = Some(summary.clone());
+            self.tls_request_sent = true;
+            self.http.state = HttpState::Receiving;
+            self.http.last_activity_tick = ticks;
+            self.push_log(false, format!("TLS : poignée de main réussie ({})", summary));
+        }
+        let plaintext = self.tls.take_plaintext();
+        if !plaintext.is_empty() {
+            self.http_on_data(&plaintext, ticks);
+        }
+        if self.tls.is_closed() && self.http.state == HttpState::Receiving {
+            self.http_finish(ticks, false);
+        }
     }
 
     fn http_on_data(&mut self, data: &[u8], ticks: u64) {
@@ -1387,6 +1546,7 @@ impl NetStack {
                 host: self.http.host.clone(),
                 port: self.http.port,
                 path: self.http.path.clone(),
+                tls: self.http.tls,
                 ipv4: None,
             };
             let new_url = match resolve_location(&base, location) {
@@ -1400,15 +1560,18 @@ impl NetStack {
                 Ok(parsed) => {
                     self.http.redirects = self.http.redirects.saturating_add(1);
                     let redirects = self.http.redirects;
-                    let generation = self.http.generation;
                     let old_url = self.http.url.clone();
                     self.http.reset_transfer();
-                    self.http.generation = generation;
+                    // Use a fresh ephemeral port for the redirected request: the
+                    // server may still hold the previous connection on the old
+                    // 4-tuple (for example on a same-host redirect).
+                    self.http.generation = self.http.generation.wrapping_add(1);
                     self.http.redirects = redirects;
                     self.http.url = parsed.full_url();
                     self.http.host = parsed.host.clone();
                     self.http.port = parsed.port;
                     self.http.path = parsed.path.clone();
+                    self.http.tls = parsed.tls;
                     self.http.resolved_ip = parsed.ipv4;
                     self.http.state = if parsed.ipv4.is_some() {
                         HttpState::Connecting
@@ -1418,9 +1581,11 @@ impl NetStack {
                     self.http.started_tick = ticks;
                     self.http.last_activity_tick = ticks;
                     self.tcp.active = false;
+                    self.tls = TlsClient::new();
+                    self.tls_request_sent = false;
                     self.dns_active = false;
                     self.dns_answer = None;
-                    self.push_log(false, format!("HTTP redirection {} → {}", old_url, self.http.url));
+                    self.push_log(false, format!("Redirection {} → {}", old_url, self.http.url));
                 }
                 Err(err) => self.http_fail(ticks, err.message()),
             }
@@ -1488,10 +1653,12 @@ impl NetStack {
         self.http.truncated_body = trunc;
         self.http.state = HttpState::Done;
         self.http.last_activity_tick = ticks;
+        let scheme = if self.http.tls { "HTTPS" } else { "HTTP" };
         self.push_log(
             false,
             format!(
-                "HTTP {} : {} octets{} — {}",
+                "{} {} : {} octets{} — {}",
+                scheme,
                 self.http.status_code.unwrap_or(0),
                 bytes,
                 if trunc { " (tronqué)" } else { "" },
@@ -1510,7 +1677,8 @@ impl NetStack {
         self.tcp.active = false;
         self.tcp.state = TcpState::Closed;
         self.dns_active = false;
-        self.push_log(true, format!("HTTP erreur : {}", msg));
+        let scheme = if self.http.tls { "HTTPS" } else { "HTTP" };
+        self.push_log(true, format!("{} erreur : {}", scheme, msg));
     }
 }
 
@@ -1781,5 +1949,123 @@ mod tests {
         let icmp_off = ip_off + 20;
         assert_eq!(reply[icmp_off], 0); // echo reply
         assert_eq!(&reply[icmp_off + 8..icmp_off + 12], b"ping");
+    }
+
+    fn arp_reply_frame(src_mac: MacAddr, src_ip: Ipv4Addr, dst_mac: MacAddr, dst_ip: Ipv4Addr) -> Vec<u8> {
+        let mut f = vec![0u8; 14 + 28];
+        f[0..6].copy_from_slice(&dst_mac.0);
+        f[6..12].copy_from_slice(&src_mac.0);
+        f[12..14].copy_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+        let p = &mut f[14..];
+        p[0..2].copy_from_slice(&1u16.to_be_bytes());
+        p[2..4].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        p[4] = 6;
+        p[5] = 4;
+        p[6..8].copy_from_slice(&2u16.to_be_bytes()); // reply
+        p[8..14].copy_from_slice(&src_mac.0);
+        p[14..18].copy_from_slice(&src_ip.0);
+        p[18..24].copy_from_slice(&dst_mac.0);
+        p[24..28].copy_from_slice(&dst_ip.0);
+        f
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_frame(
+        src_mac: MacAddr,
+        dst_mac: MacAddr,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut seg = vec![0u8; 20 + payload.len()];
+        seg[0..2].copy_from_slice(&src_port.to_be_bytes());
+        seg[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        seg[4..8].copy_from_slice(&seq.to_be_bytes());
+        seg[8..12].copy_from_slice(&ack.to_be_bytes());
+        seg[12] = 0x50;
+        seg[13] = flags;
+        seg[14..16].copy_from_slice(&64240u16.to_be_bytes());
+        seg[20..].copy_from_slice(payload);
+        let csum = l4_checksum(src_ip, dst_ip, IP_PROTO_TCP, &seg);
+        seg[16..18].copy_from_slice(&csum.to_be_bytes());
+        ipv4_frame(src_mac, dst_mac, src_ip, dst_ip, IP_PROTO_TCP, &seg)
+    }
+
+    fn tcp_payload(frame: &[u8]) -> Vec<u8> {
+        let ip_total = be16(frame, 16) as usize;
+        frame[14 + 40..14 + ip_total].to_vec()
+    }
+
+    #[test]
+    fn https_requires_clock_starts_tls_and_redirect_uses_new_port() {
+        let client = MacAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let server = MacAddr([0x52, 0x54, 0x00, 0x12, 0x35, 0x56]);
+        let client_ip = Ipv4Addr::new(10, 0, 2, 15);
+        let server_ip = Ipv4Addr::new(10, 0, 2, 2);
+        let mut stack = NetStack::new();
+        let mut dev = MockDev::new();
+        stack.attach(client, 0);
+        stack.phase = NetPhase::Online;
+        stack.ip = client_ip;
+        stack.netmask = Ipv4Addr::new(255, 255, 255, 0);
+        stack.gateway = server_ip;
+        stack.dns = Ipv4Addr::new(10, 0, 2, 3);
+        dev.push_rx(arp_reply_frame(server, server_ip, client, client_ip));
+
+        // 1. Without a wall clock, HTTPS must fail once TCP is established.
+        stack.request("https://10.0.2.2/", 1);
+        stack.poll(1, &mut dev); // ARP reply is consumed, then SYN is sent
+        let syn = dev.tx.last().unwrap().clone();
+        let port = be16(&syn, 34);
+        let seq = be32(&syn, 38);
+        dev.push_rx(tcp_frame(server, client, server_ip, client_ip, 443, port, 5000, seq.wrapping_add(1), 0x12, &[]));
+        stack.poll(2, &mut dev);
+        assert_eq!(stack.http.state, HttpState::Failed);
+        assert!(stack.http.error.as_deref().unwrap().contains("Horloge"));
+
+        // 2. With a wall clock, the connection enters the TLS phase and sends
+        // a TLS 1.2 ClientHello record.
+        stack.set_wall_clock(1_800_000_000);
+        stack.request("https://10.0.2.2/", 10);
+        stack.poll(10, &mut dev);
+        let syn = dev.tx.last().unwrap().clone();
+        let port = be16(&syn, 34);
+        let seq = be32(&syn, 38);
+        dev.push_rx(tcp_frame(server, client, server_ip, client_ip, 443, port, 6000, seq.wrapping_add(1), 0x12, &[]));
+        stack.poll(11, &mut dev);
+        assert_eq!(stack.http.state, HttpState::Securing);
+        assert!(stack.tls.is_active());
+        let payload = tcp_payload(dev.tx.last().unwrap());
+        assert_eq!(&payload[..3], &[22, 0x03, 0x01], "TLS handshake record header");
+        assert_eq!(payload[5], 1, "ClientHello");
+
+        // 3. A plain HTTP same-host redirect must use a fresh TCP port so the
+        // server does not confuse it with the previous connection.
+        stack.request("http://10.0.2.2/", 20);
+        stack.poll(20, &mut dev);
+        let syn1 = dev.tx.last().expect("SYN frame").clone();
+        assert_eq!(syn1[14 + 20 + 13] & 0x02, 0x02, "SYN flag");
+        let port1 = be16(&syn1, 34);
+        let seq1 = be32(&syn1, 38);
+        dev.push_rx(tcp_frame(server, client, server_ip, client_ip, 80, port1, 7000, seq1.wrapping_add(1), 0x12, &[]));
+        stack.poll(21, &mut dev);
+        assert_eq!(stack.http.state, HttpState::Receiving);
+        let get = tcp_payload(dev.tx.last().unwrap());
+        let get_len = get.len();
+        let rcv_nxt = seq1.wrapping_add(1 + get_len as u32);
+        let resp = b"HTTP/1.0 302 Found\r\nLocation: /next\r\n\r\n";
+        dev.push_rx(tcp_frame(server, client, server_ip, client_ip, 80, port1, 7001, rcv_nxt, 0x18, resp));
+        stack.poll(22, &mut dev);
+        assert_eq!(stack.http.state, HttpState::Connecting);
+        assert_eq!(stack.http.url, "http://10.0.2.2/next");
+        stack.poll(23, &mut dev);
+        let syn2 = dev.tx.last().unwrap();
+        let port2 = be16(syn2, 34);
+        assert_ne!(port1, port2, "redirect must use a new ephemeral port");
     }
 }

@@ -95,7 +95,7 @@ impl TerminalApp {
                 let dns_s = status.dns.format(&mut dns).to_string();
                 let mac_s = format_mac(status.mac, &mut mac).to_string();
                 self.push(&alloc::format!(
-                    "Réseau : {} ({})\nIP : {}   Passerelle : {}   DNS : {}\nMAC : {}\nHTTP : {}   Trames : {} reçues / {} envoyées",
+                    "Réseau : {} ({})\nIP : {}   Passerelle : {}   DNS : {}\nMAC : {}\nWeb (HTTP/HTTPS) : {}   Trames : {} reçues / {} envoyées",
                     status.phase.label(),
                     if status.present { "carte e1000" } else { "aucune carte" },
                     ip_s,

@@ -1,6 +1,6 @@
 # MiniDesignOS
 
-> Current version: **0.2.0.1** (pre-1.0, unstable base)
+> Current version: **0.3.0.0** (pre-1.0, unstable base)
 
 MiniDesignOS is a tiny, design-first **x86_64 operating system** with a homemade Rust kernel.  
 Temporary project name: **MiniDesignOS**.
@@ -12,6 +12,7 @@ The current base focuses on a premium minimal boot experience and a small deskto
 - PS/2 mouse support: on-screen pointer, clickable launcher and controls, draggable windows
 - Simple window manager (no wallpaper) with truly rounded window corners and clickable traffic lights (close, minimize, maximize/restore)
 - Menu bar + keyboard shortcuts
+- **Power options** in the system menu: **Éteindre**, **Redémarrer**, **Mettre en veille** and **Annuler**, with dedicated shutdown, restart and sleep screens
 - Switchable look: **dark/light** theme + accent color
 - Built-in apps (French UI): **À propos**, **Terminal**, **Calculateur**, **Paramètres**
 - AZERTY (default) and QWERTY layouts, including AltGr symbols and numeric keypad input
@@ -24,12 +25,14 @@ The current base focuses on a premium minimal boot experience and a small deskto
 
 - **Boot**: minimal premium screen, then fade into desktop.
 - **Desktop**: flat canvas (no wallpaper), top menu bar, smoothly rounded windows, traffic-light buttons.
+- **Power**: the system menu's **Option d'alimentation** opens a submenu; choosing **Éteindre** or **Redémarrer** shows an animated full-screen transition with progress and step text before the firmware powers off or resets the machine. **Mettre en veille** dims the screen until a key press or mouse click wakes it.
 - **Input**: keyboard and PS/2 mouse (the cursor is drawn by the kernel compositor).
 
 ## Mouse
 
 - Move the pointer with the PS/2 mouse (works in QEMU and on real PS/2 hardware).
 - Click **Applications** in the menu bar to open the system launcher; hover highlights rows and click opens the app.
+- Click **Option d'alimentation** in the launcher to expand its submenu to the right: **Éteindre** (shutdown screen), **Redémarrer** (restart screen), **Mettre en veille** (sleep screen) or **Annuler**.
 - Click a window to focus and raise it. Drag its titlebar to move it.
 - Use the titlebar lights: **red** closes, **yellow** minimizes, **green** maximizes/restores.
 - Click buttons and fields inside apps; button clicks behave exactly like `Enter` on the focused control.
@@ -49,11 +52,11 @@ The current base focuses on a premium minimal boot experience and a small deskto
 | `Alt + M` | Toggle dark/light theme |
 | `Alt + L` | Toggle AZERTY/QWERTY layout |
 | `Alt + Arrows` | Move focused window |
-| `Alt + Suppr` | Shutdown (QEMU exit in VM) |
+| `Alt + Suppr` | Open power options (Éteindre / Redémarrer / Mettre en veille) |
 | `Tab` / `Enter` | Navigate / activate controls inside apps |
 | `Arrows` | Move inside app controls (e.g. calculator grid) |
 
-Terminal commands: `aide`, `infos`, `apps`, `ouvrir <app>`, `calc <expr>`, `theme sombre|clair`, `accent bleu|violet|émeraude|corail`, `clavier azerty|qwerty`, `tempo`, `clear`, `eteindre`.
+Terminal commands: `aide`, `infos`, `apps`, `ouvrir <app>`, `calc <expr>`, `theme sombre|clair`, `accent bleu|violet|émeraude|corail`, `clavier azerty|qwerty`, `tempo`, `clear`, `eteindre`, `redemarrer`, `veille`.
 
 On AZERTY, digits are typed with `Shift` + the number row; `AltGr` gives symbols such as `@`, `#`, `[`, `]`, `{`, `}` and `€`. The numeric keypad always enters digits and operators.
 
@@ -66,8 +69,9 @@ On AZERTY, digits are typed with `Shift` + the number row; `AltGr` gives symbols
 │   ├── limine.rs        # Limine protocol responses
 │   ├── mm.rs            # small heap allocator
 │   ├── boot.rs          # premium boot screen
+│   ├── power.rs         # shutdown / restart / sleep screens (library)
 │   ├── selftest.rs      # in-kernel sanity checks
-│   ├── arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/mouse/serial
+│   ├── arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/mouse/serial/power
 │   ├── gfx/             # framebuffer canvas, theme, widgets, baked font atlas
 │   ├── apps/            # built-in apps
 │   ├── input.rs         # PS/2 keyboard + mouse decoders, AZERTY/QWERTY layouts
@@ -144,6 +148,7 @@ Versioning starts at **0.x.x.x** (no 1.0.0 until a stable release). PR flow: `ag
 - Fast paths keep the software compositor responsive even under QEMU/TCG: hardware `sqrtss` for corner anti-aliasing, span fills for rounded interiors, corner-only SDF evaluation for outlines, and shadows clipped to their visible strips around windows.
 - The calculator uses fixed-point integer math (no floating-point formatting dependency in the kernel path).
 - The font is pre-baked at build-tool time (`tools/gen_font.py`) from Inter (SIL OFL 1.1), keeping runtime simple.
+- Power transitions render at ~25 fps for 2 seconds, then the kernel requests ACPI S5 soft-off (QEMU q35/Bochs/VirtualBox ports, `isa-debug-exit` fallback) or resets via the PS/2 controller pulse, the PCI reset control register and a triple-fault fallback. Restart in QEMU requires omitting `-no-reboot`, so `make qemu` reboots the ISO instead of exiting.
 - The kernel runs with the legacy 8259 PIC + PIT in uniprocessor mode and disables the local APIC so IRQ0/IRQ1/IRQ12 are delivered reliably under QEMU/TCG/WHPX.
 
 ## Roadmap (next)

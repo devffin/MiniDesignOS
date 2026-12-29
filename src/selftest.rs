@@ -60,11 +60,26 @@ pub fn run() -> usize {
     // 5. Window manager: launch, focus, theme, close.
     let mut desktop = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
     let ev = KeyEvent { key: KeyCode::F2, alt: true, ctrl: false, shift: false, altgr: false, pressed: true };
-    assert!(desktop.handle_key(ev, &info, 0));
+    assert!(desktop.handle_key(ev, &info, 0).is_none());
     assert_eq!(desktop.windows.len(), 1);
     let ev = KeyEvent { key: KeyCode::M, alt: true, ctrl: false, shift: false, altgr: false, pressed: true };
-    assert!(desktop.handle_key(ev, &info, 0));
+    assert!(desktop.handle_key(ev, &info, 0).is_none());
     assert_eq!(desktop.theme.mode, ThemeMode::Light);
+    checks += 1;
+
+    // 5b. Power options submenu: Alt+Suppr opens it, menuing selects Restart.
+    let mut pdesk = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
+    let alt = |key| KeyEvent { key, alt: true, ctrl: false, shift: false, altgr: false, pressed: true };
+    let plain = |key| KeyEvent { key, alt: false, ctrl: false, shift: false, altgr: false, pressed: true };
+    assert!(pdesk.handle_key(alt(KeyCode::Delete), &info, 0).is_none());
+    assert!(pdesk.menu_open && pdesk.power_open);
+    assert!(pdesk.handle_key(plain(KeyCode::Down), &info, 0).is_none());
+    assert_eq!(pdesk.power_cursor, 1);
+    assert_eq!(
+        pdesk.handle_key(plain(KeyCode::Enter), &info, 0),
+        Some(minidesignos::power::PowerAction::Restart)
+    );
+    assert!(!pdesk.menu_open && !pdesk.power_open);
     checks += 1;
 
     // 6. Framebuffer software renderer on a small off-screen surface.

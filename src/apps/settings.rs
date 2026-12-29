@@ -13,12 +13,13 @@ use alloc::vec::Vec;
 #[derive(Default)]
 pub struct SettingsApp;
 
-const SHORTCUTS: [(&str, &str); 7] = [
+const SHORTCUTS: [(&str, &str); 8] = [
     ("Alt + F1…F4", "Ouvrir une application"),
     ("Alt + Tab / Q", "Changer / fermer une fenêtre"),
     ("Alt + Flèches", "Déplacer la fenêtre"),
     ("Alt + M / L", "Thème / clavier"),
     ("Alt + Espace", "Menu système"),
+    ("Alt + Suppr", "Options d'alimentation"),
     ("Souris", "Cliquer, glisser, fenêtres"),
     ("Tab / Entrée", "Naviguer / valider"),
 ];

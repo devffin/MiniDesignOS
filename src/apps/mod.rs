@@ -1,4 +1,4 @@
-//! Built-in applications for MiniDesignOS v0.1.
+//! Built-in applications for MiniDesignOS.
 
 pub mod about;
 pub mod calculator;

@@ -20,7 +20,25 @@ use boot::BootScreen;
 use minidesignos::gfx::canvas::Canvas;
 use minidesignos::gfx::theme::{Accent, Theme, ThemeMode};
 use minidesignos::input::{DecoderState, Layout, MouseDecoder};
+use minidesignos::power::{render_sleep, PowerAction, PowerScreen};
 use minidesignos::wm::{Desktop, SystemInfo};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Desktop,
+    Shutdown,
+    Restart,
+    Sleep,
+}
+
+/// Switch to the screen matching a power action selected on the desktop.
+fn begin_power(action: PowerAction, ticks: u64) -> (Mode, Option<PowerScreen>) {
+    match action {
+        PowerAction::Shutdown => (Mode::Shutdown, Some(PowerScreen::new(PowerAction::Shutdown, ticks))),
+        PowerAction::Restart => (Mode::Restart, Some(PowerScreen::new(PowerAction::Restart, ticks))),
+        PowerAction::Sleep => (Mode::Sleep, None),
+    }
+}
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -154,51 +172,97 @@ pub extern "C" fn kernel_main() -> ! {
     let mut first_frame = false;
     let mut was_booting = true;
     let mut dirty = true;
+    let mut mode = Mode::Desktop;
+    let mut power_screen: Option<PowerScreen> = None;
 
-    // Frame pacing: 25 fps while the boot animation/crossfade runs, 30 fps max
-    // for the desktop. An idle desktop is only redrawn when something changes
-    // (input/launcher/open windows, or the uptime seconds readout).
+    // Frame pacing: 25 fps while the boot animation/crossfade runs or while a
+    // power transition is on screen, 30 fps max for the desktop, and a slow
+    // pulse (~12 fps) for the sleep screen. An idle desktop is only redrawn
+    // when something changes (input/launcher/open windows, or the uptime
+    // seconds readout).
     const BOOT_FRAME_TICKS: u64 = 4;
     const DESKTOP_FRAME_TICKS: u64 = 3;
+    const POWER_FRAME_TICKS: u64 = 4;
+    const SLEEP_FRAME_TICKS: u64 = 8;
 
     loop {
         let ticks = arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        let booting = !boot.finished(ticks);
 
+        // Input is ignored while the boot screen is visible and while a
+        // shutdown/restart transition is playing.
         while let Some(sc) = keyboard::pop() {
-            if let Some(ev) = decoder.decode(sc, desktop.layout) {
-                if ev.pressed {
-                    if !desktop.handle_key(ev, &info, ticks) {
-                        qemu_exit(0);
+            let Some(ev) = decoder.decode(sc, desktop.layout) else { continue };
+            if !ev.pressed || booting {
+                continue;
+            }
+            match mode {
+                Mode::Desktop => {
+                    if let Some(action) = desktop.handle_key(ev, &info, ticks) {
+                        let (next_mode, screen) = begin_power(action, ticks);
+                        mode = next_mode;
+                        power_screen = screen;
                     }
                     dirty = true;
                 }
+                Mode::Sleep => {
+                    mode = Mode::Desktop;
+                    dirty = true;
+                    log("MINIDESIGNOS_WAKE");
+                }
+                Mode::Shutdown | Mode::Restart => {}
             }
         }
 
         while let Some(byte) = mouse::pop() {
-            if let Some(pkt) = mouse_decoder.feed(byte) {
-                // Ignore pointer input while the boot screen still covers the desktop.
-                if boot.finished(ticks) {
-                    if !desktop.handle_mouse(pkt, &info, ticks) {
-                        qemu_exit(0);
+            let Some(pkt) = mouse_decoder.feed(byte) else { continue };
+            if booting {
+                continue;
+            }
+            match mode {
+                Mode::Desktop => {
+                    if let Some(action) = desktop.handle_mouse(pkt, &info, ticks) {
+                        let (next_mode, screen) = begin_power(action, ticks);
+                        mode = next_mode;
+                        power_screen = screen;
                     }
+                    dirty = true;
+                }
+                Mode::Sleep => {
+                    // Track the pointer while asleep so the cursor wakes where
+                    // the mouse ended up. A click wakes the desktop without
+                    // being delivered as a click on whatever is underneath.
+                    desktop.mouse_x = (desktop.mouse_x + pkt.dx).clamp(0, (desktop.screen_w - 1).max(0));
+                    desktop.mouse_y = (desktop.mouse_y + pkt.dy).clamp(0, (desktop.screen_h - 1).max(0));
+                    desktop.mouse_buttons = pkt.buttons;
+                    if pkt.buttons.left || pkt.buttons.right || pkt.buttons.middle {
+                        mode = Mode::Desktop;
+                        dirty = true;
+                        log("MINIDESIGNOS_WAKE");
+                    }
+                }
+                Mode::Shutdown | Mode::Restart => {}
+            }
+        }
+
+        if !booting {
+            if was_booting {
+                was_booting = false;
+                dirty = true;
+                if !selftest_sent {
+                    log("MINIDESIGNOS_READY");
+                    selftest_sent = true;
+                }
+            }
+            if mode == Mode::Desktop {
+                let sec = ticks / 100;
+                if sec != last_uptime_sec {
+                    last_uptime_sec = sec;
                     dirty = true;
                 }
             }
         }
 
-        let booting = !boot.finished(ticks);
-        if !booting {
-            if was_booting {
-                was_booting = false;
-                dirty = true;
-            }
-            let sec = ticks / 100;
-            if sec != last_uptime_sec {
-                last_uptime_sec = sec;
-                dirty = true;
-            }
-        }
         let elapsed = if last_drawn_tick == u64::MAX {
             u64::MAX
         } else {
@@ -207,39 +271,72 @@ pub extern "C" fn kernel_main() -> ! {
         let due = if booting {
             elapsed >= BOOT_FRAME_TICKS
         } else {
-            dirty && elapsed >= DESKTOP_FRAME_TICKS
+            match mode {
+                Mode::Desktop => dirty && elapsed >= DESKTOP_FRAME_TICKS,
+                Mode::Sleep => dirty || elapsed >= SLEEP_FRAME_TICKS,
+                Mode::Shutdown | Mode::Restart => dirty || elapsed >= POWER_FRAME_TICKS,
+            }
         };
 
         if due {
-            info.memory_used = mm::used() as u64;
             if booting {
+                info.memory_used = mm::used() as u64;
                 // While the boot screen is fully opaque, skip rendering the
                 // desktop underneath (saves a lot of work, especially in TCG).
                 if boot.fade(ticks) > 0 {
                     desktop.render(&mut canvas, &info, ticks);
                 }
                 boot.render(&mut canvas, ticks, &desktop.theme, version);
-            } else {
-                desktop.render(&mut canvas, &info, ticks);
-                dirty = false;
-            }
-            canvas.flush_to(pixels, width, stride);
-            last_drawn_tick = ticks;
+                canvas.flush_to(pixels, width, stride);
+                last_drawn_tick = ticks;
 
-            if !first_frame {
-                log("MINIDESIGNOS_FRAME_OK");
-                first_frame = true;
-                if selftest_mode {
-                    // Self-test proves boot + heap + render path works.
-                    log("MINIDESIGNOS_READY");
-                    log("MINIDESIGNOS_SELFTEST_DONE");
-                    qemu_exit(0);
+                if !first_frame {
+                    log("MINIDESIGNOS_FRAME_OK");
+                    first_frame = true;
+                    if selftest_mode {
+                        // Self-test proves boot + heap + render path works.
+                        log("MINIDESIGNOS_READY");
+                        log("MINIDESIGNOS_SELFTEST_DONE");
+                        qemu_exit(0);
+                    }
                 }
-            }
-
-            if !selftest_sent && !booting {
-                log("MINIDESIGNOS_READY");
-                selftest_sent = true;
+            } else {
+                match mode {
+                    Mode::Desktop => {
+                        info.memory_used = mm::used() as u64;
+                        desktop.render(&mut canvas, &info, ticks);
+                        canvas.flush_to(pixels, width, stride);
+                        last_drawn_tick = ticks;
+                        dirty = false;
+                    }
+                    Mode::Sleep => {
+                        render_sleep(&mut canvas, ticks, &desktop.theme, version);
+                        canvas.flush_to(pixels, width, stride);
+                        last_drawn_tick = ticks;
+                        dirty = false;
+                    }
+                    Mode::Shutdown | Mode::Restart => {
+                        let ps = power_screen.as_ref().expect("power screen");
+                        if ps.finished(ticks) {
+                            match mode {
+                                Mode::Shutdown => {
+                                    log("MINIDESIGNOS_POWER_OFF");
+                                    arch::power::shutdown();
+                                }
+                                Mode::Restart => {
+                                    log("MINIDESIGNOS_REBOOTING");
+                                    arch::power::reboot();
+                                }
+                                _ => unreachable!(),
+                            }
+                        } else {
+                            ps.render(&mut canvas, ticks, &desktop.theme, version);
+                            canvas.flush_to(pixels, width, stride);
+                            last_drawn_tick = ticks;
+                            dirty = false;
+                        }
+                    }
+                }
             }
         }
 

@@ -53,7 +53,7 @@ impl AppKind {
 
     pub fn default_rect(self, screen_w: i32, screen_h: i32) -> Rect {
         match self {
-            Self::About => centered(screen_w, screen_h, 570, 460),
+            Self::About => centered(screen_w, screen_h, 570, 490),
             Self::Terminal => { let r = centered(screen_w, screen_h, 700, 430); Rect::new(r.x+42, r.y+20, r.w, r.h) },
             Self::Calculator => { let r = centered(screen_w, screen_h, 330, 440); Rect::new(r.x-64, r.y-8, r.w, r.h) },
             Self::Settings => { let r = centered(screen_w, screen_h, 620, 530); Rect::new(r.x+26, r.y+34, r.w, r.h) },

@@ -333,7 +333,7 @@ impl BrowserApp {
                 &mut out,
                 &mut y,
                 &mut total_h,
-                "HTTPS : TLS 1.2 · RSA · X25519 · certificats vérifiés. JavaScript et CSS ne sont pas pris en charge.".to_string(),
+                "HTTPS : TLS 1.3 · TLS 1.2 · RSA · X25519 · certificats vérifiés. JavaScript et CSS ne sont pas pris en charge.".to_string(),
                 FontId::Small,
                 true,
                 19,

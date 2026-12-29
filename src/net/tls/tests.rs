@@ -30,11 +30,122 @@ fn run_vector(name_server: &[u8], name_client: &[u8], name_hello: &[u8], name_ht
     assert!(client.is_closed(), "expected close_notify to close the session");
     assert_eq!(client.take_outgoing(), name_client);
     assert_eq!(client.take_plaintext(), name_http);
+    assert_eq!(client.version(), Some(TlsVersion::Tls12));
+    assert_eq!(client.profile(), TLS12_PROFILE);
     let chain = client.verified_chain().expect("verified chain");
     assert_eq!(chain.leaf_cn, "tls.test");
     assert_eq!(chain.issuer_cn, "MiniDesignOS Test Root");
     assert_eq!(chain.anchor_cn, "MiniDesignOS Test Root");
     client
+}
+
+fn run_tls13_vector() -> TlsClient {
+    let server = include_bytes!("testdata/tls13_server.bin");
+    let client_flight = include_bytes!("testdata/tls13_client.bin");
+    let hello = include_bytes!("testdata/tls13_hello.bin");
+    let http = include_bytes!("testdata/tls13_http.bin");
+    let client_app = include_bytes!("testdata/tls13_client_app.bin");
+
+    let mut client = TlsClient::new();
+    client.start_with_roots("tls.test", false, TEST_NOW, &entropy(), &roots());
+    assert_eq!(client.state(), TlsState::Handshaking);
+    assert_eq!(client.take_outgoing(), hello);
+
+    // Leave out the trailing encrypted close_notify (24 bytes) so the session
+    // is still established when we queue the HTTP request.
+    let without_close = &server[..server.len() - 24];
+    for chunk in without_close.chunks(7) {
+        client.feed_tcp(chunk);
+    }
+    assert!(!client.is_failed(), "handshake failed: {:?}", client.error());
+    assert!(client.is_established(), "state={:?} err={:?}", client.state(), client.error());
+    assert_eq!(client.version(), Some(TlsVersion::Tls13));
+    assert_eq!(client.profile(), TLS13_PROFILE);
+    assert_eq!(client.take_outgoing(), client_flight);
+    assert_eq!(client.take_plaintext(), http);
+    let chain = client.verified_chain().expect("verified chain");
+    assert_eq!(chain.leaf_cn, "tls.test");
+    assert_eq!(chain.anchor_cn, "MiniDesignOS Test Root");
+    assert_eq!(client.queue_application(b"GET / HTTP/1.0\r\n\r\n"), Ok(()));
+    assert_eq!(client.take_outgoing(), client_app);
+    // Feeding the encrypted close_notify closes the session cleanly.
+    client.feed_tcp(&server[server.len() - 24..]);
+    assert!(client.is_closed(), "state={:?} err={:?}", client.state(), client.error());
+    client
+}
+
+#[test]
+fn full_tls13_handshake_vector() {
+    run_tls13_vector();
+}
+
+#[test]
+fn tls13_rejects_unexpected_cipher_suite_in_server_hello() {
+    let mut server = include_bytes!("testdata/tls13_server.bin").to_vec();
+    // Cipher suite in ServerHello: record(5) + handshake(4) + legacy_version(2)
+    // + random(32) + session_id_len(1) + session_id(32) = offset 76.
+    assert_eq!(&server[76..78], &[0x13, 0x01]);
+    server[76..78].copy_from_slice(&[0xc0, 0x2f]);
+    let mut client = TlsClient::new();
+    client.start_with_roots("tls.test", false, TEST_NOW, &entropy(), &roots());
+    client.take_outgoing();
+    client.feed_tcp(&server);
+    assert!(client.is_failed());
+    assert!(
+        client.error().unwrap().contains("suite cryptographique"),
+        "unexpected error: {:?}",
+        client.error()
+    );
+}
+
+#[test]
+fn tls13_encrypted_extensions_accepts_supported_groups_and_rejects_unknown() {
+    // Exact layout sent by www.microsoft.com: empty server_name followed by
+    // supported_groups (X25519MLKEM768, X25519, P-256).
+    let microsoft_ee = [
+        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x06, 0x11, 0xec,
+        0x00, 0x1d, 0x00, 0x17,
+    ];
+    let mut client = TlsClient::new();
+    assert_eq!(client.on_encrypted_extensions(&microsoft_ee), Ok(()));
+
+    // Malformed supported_groups vector.
+    let bad_groups = [
+        0x00, 0x08, 0x00, 0x0a, 0x00, 0x04, 0x00, 0x03, 0x00, 0x1d,
+    ];
+    assert!(client.on_encrypted_extensions(&bad_groups).is_err());
+
+    // Extension that was not offered and is not allowed in EE.
+    let alpn = [0x00, 0x06, 0x00, 0x10, 0x00, 0x02, 0x00, 0x00];
+    let err = client.on_encrypted_extensions(&alpn).unwrap_err();
+    assert!(err.contains("non prise en charge"), "err={err}");
+}
+
+#[test]
+fn tls13_tampered_application_record_fails_authentication() {
+    let mut server = include_bytes!("testdata/tls13_server.bin").to_vec();
+    // Flip a bit in the last byte of the first post-handshake application
+    // record (the first type-23 record after the server's encrypted handshake
+    // record). The handshake record is also type 23, so skip the one carrying
+    // the encrypted flight (whose ciphertext is longer than 200 bytes).
+    let mut pos = 0usize;
+    let mut target = None;
+    while pos + 5 <= server.len() {
+        let ctype = server[pos];
+        let len = u16::from_be_bytes([server[pos + 3], server[pos + 4]]) as usize;
+        if ctype == CT_APPLICATION_DATA && len < 200 && target.is_none() {
+            target = Some(pos + 5 + len - 1);
+        }
+        pos += 5 + len;
+    }
+    let idx = target.expect("application record");
+    server[idx] ^= 0x01;
+    let mut client = TlsClient::new();
+    client.start_with_roots("tls.test", false, TEST_NOW, &entropy(), &roots());
+    client.take_outgoing();
+    client.feed_tcp(&server);
+    assert!(client.is_failed());
+    assert!(client.error().unwrap().contains("déchiffrement"), "err={:?}", client.error());
 }
 
 #[test]
@@ -87,12 +198,16 @@ fn client_hello_has_sni_cipher_and_signature_algorithms() {
     let body = &hello[5..];
     // Handshake type ClientHello.
     assert_eq!(body[0], 1);
-    // TLS 1.2, cipher 0xC02F and the six RSA signature algorithms are present.
+    // TLS 1.3 (0x1301) and TLS 1.2 (0xC02F) cipher suites, the six RSA
+    // signature algorithms, supported_versions, an X25519 key share and the
+    // TLS 1.2 extensions are present.
     let find = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
     assert!(find(&[0x03, 0x03]));
-    assert!(find(&[0x00, 0x02, 0xc0, 0x2f]));
+    assert!(find(&[0x00, 0x04, 0x13, 0x01, 0xc0, 0x2f]));
     assert!(find(b"tls.test"));
     assert!(find(&[0x04, 0x01, 0x05, 0x01, 0x06, 0x01, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06]));
+    assert!(find(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]));
+    assert!(find(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]));
     assert!(find(&[0xff, 0x01]));
 }
 

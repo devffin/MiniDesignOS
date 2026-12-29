@@ -11,7 +11,7 @@ use minidesignos::input::{DecoderState, KeyEvent, KeyCode, Layout, MouseDecoder}
 use minidesignos::logging::{format_timestamp, parse_log_level, vector_name, Level};
 use minidesignos::net::http::{parse_html_document, parse_url};
 use minidesignos::net::{checksum, NetStack};
-use minidesignos::util::TextBuf;
+use minidesignos::util::{format_utc_datetime, TextBuf};
 use minidesignos::wm::{Desktop, SystemInfo};
 use alloc::vec;
 
@@ -107,6 +107,35 @@ pub fn run() -> usize {
         assert!(cipher.decrypt(&[0x22; 12], b"aad", &sealed[..sealed.len() - 1]).is_none());
 
         assert!(root_count() >= 80, "embedded root store is incomplete");
+        checks += 1;
+    }
+
+    // 3d. NTP packet helpers, TLS 1.3 key schedule and UTC clock formatting.
+    {
+        use minidesignos::net::crypto::hkdf_extract;
+        use minidesignos::net::crypto::sha2::Sha256;
+        use minidesignos::net::crypto::{hkdf_expand_label, tls13_derive_secret};
+        use minidesignos::net::ntp;
+
+        let ts = ntp::unix_to_ntp(1_798_545_600, 0);
+        let req = ntp::build_request(ts);
+        assert_eq!(req[0], 0x23);
+        assert_eq!(ntp::ntp_to_unix_secs(ts), 1_798_545_600);
+
+        let zeros = [0u8; 32];
+        let empty_hash = Sha256::digest(b"");
+        let early = hkdf_extract(&zeros, &zeros);
+        let derived = tls13_derive_secret(&early, b"derived", &empty_hash);
+        assert_ne!(derived, zeros);
+        let mut key = [0u8; 16];
+        hkdf_expand_label(&derived, b"key", &[], &mut key);
+        assert_ne!(key, [0u8; 16]);
+
+        let mut dt = TextBuf::<32>::new();
+        assert_eq!(
+            format_utc_datetime(1_798_545_600, &mut dt),
+            "2026-12-29 12:00:00"
+        );
         checks += 1;
     }
 

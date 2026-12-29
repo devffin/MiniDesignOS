@@ -4,6 +4,7 @@
 
 pub mod crypto;
 pub mod http;
+pub mod ntp;
 pub mod tls;
 
 use alloc::format;
@@ -17,7 +18,7 @@ use http::{
     find_header_end, parse_ipv4, parse_page, parse_response_head, parse_url, resolve_location,
     HttpSession, HttpState, ParsedUrl, MAX_BODY_BYTES, MAX_REDIRECT_COUNT,
 };
-use tls::{TlsClient, TLS_PROFILE};
+use tls::TlsClient;
 use crypto::sha2::Sha256;
 
 const ETH_HEADER_LEN: usize = 14;
@@ -39,6 +40,12 @@ const HTTP_IDLE_TICKS: u64 = 1500; // 15 s
 const MAX_RX_FRAMES_PER_POLL: usize = 32;
 
 const LOCAL_DNS_PORT: u16 = 53053;
+const LOCAL_NTP_PORT: u16 = 53123;
+const NTP_RETRY_TICKS: u64 = 300; // 3 s
+const NTP_MAX_TRIES: u8 = 3;
+const NTP_TIMEOUT_TICKS: u64 = 1500; // 15 s
+const NTP_RESYNC_TICKS: u64 = 24 * 3600 * 100; // 24 h
+const DEFAULT_NTP_SERVER: &str = "pool.ntp.org";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct MacAddr(pub [u8; 6]);
@@ -92,6 +99,117 @@ impl NetPhase {
             Self::Online => "En ligne",
             Self::Failed => "Réseau indisponible",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockSource {
+    None,
+    Cmos,
+    Ntp,
+}
+
+impl ClockSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Aucune",
+            Self::Cmos => "Horloge CMOS",
+            Self::Ntp => "NTP",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NtpState {
+    Idle,
+    Resolving,
+    Requesting,
+    Synced,
+    Failed,
+}
+
+impl NtpState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Inactif",
+            Self::Resolving => "Résolution DNS…",
+            Self::Requesting => "Synchronisation…",
+            Self::Synced => "Synchronisé",
+            Self::Failed => "Échec",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NtpStatus {
+    pub state: NtpState,
+    pub offset_ms: i64,
+    pub delay_ms: u64,
+    pub stratum: u8,
+    pub server_ip: Option<Ipv4Addr>,
+    pub last_sync_tick: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeStatus {
+    pub unix: Option<u64>,
+    pub source: ClockSource,
+    pub ntp: NtpStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DnsOwner {
+    Http,
+    Ntp,
+}
+
+#[derive(Clone, Debug)]
+struct NtpClient {
+    state: NtpState,
+    server: String,
+    resolved_ip: Option<Ipv4Addr>,
+    request_ts: u64,
+    packet_sent: bool,
+    sent_tick: u64,
+    started_tick: u64,
+    tries: u8,
+    last_sync_tick: Option<u64>,
+    offset_ms: i64,
+    delay_ms: u64,
+    stratum: u8,
+    server_ip: Option<Ipv4Addr>,
+    error: Option<String>,
+    auto_started: bool,
+}
+
+impl NtpClient {
+    fn new() -> Self {
+        Self {
+            state: NtpState::Idle,
+            server: DEFAULT_NTP_SERVER.to_string(),
+            resolved_ip: None,
+            request_ts: 0,
+            packet_sent: false,
+            sent_tick: 0,
+            started_tick: 0,
+            tries: 0,
+            last_sync_tick: None,
+            offset_ms: 0,
+            delay_ms: 0,
+            stratum: 0,
+            server_ip: None,
+            error: None,
+            auto_started: false,
+        }
+    }
+
+    fn reset_query(&mut self) {
+        self.resolved_ip = None;
+        self.request_ts = 0;
+        self.packet_sent = false;
+        self.sent_tick = 0;
+        self.tries = 0;
+        self.error = None;
     }
 }
 
@@ -232,7 +350,8 @@ pub struct NetStack {
     arp_pending_ip: Ipv4Addr,
     arp_last_req: u64,
     ip_ident: u16,
-    // DNS state for the single in-flight HTTP request.
+    // DNS state shared by the HTTP request and the NTP client (one query at
+    // a time; `dns_owner` tells which requester the pending answer belongs to).
     dns_id: u16,
     dns_next_id: u16,
     dns_active: bool,
@@ -240,6 +359,8 @@ pub struct NetStack {
     dns_sent_tick: u64,
     dns_tries: u8,
     dns_answer: Option<Result<Ipv4Addr, &'static str>>,
+    dns_owner: DnsOwner,
+    ntp: NtpClient,
     tcp: TcpConn,
     /// Ethernet source MAC of the frame currently being processed, used to
     /// learn neighbor entries from IPv4 traffic.
@@ -251,8 +372,11 @@ pub struct NetStack {
     /// Entropy pool mixed by the kernel (timing samples) for TLS randomness.
     entropy_pool: [u8; 32],
     entropy_counter: u64,
-    /// Current UTC time from the RTC, used to validate certificates.
+    /// Current UTC time and the tick at which it was set, used for
+    /// certificate validity checks, the UI clock and NTP offset display.
     wall_clock_unix: Option<u64>,
+    wall_clock_tick: u64,
+    clock_source: ClockSource,
     logs: Vec<NetLogLine>,
     pub rx_frames: u64,
     pub tx_frames: u64,
@@ -290,6 +414,8 @@ impl NetStack {
             dns_sent_tick: 0,
             dns_tries: 0,
             dns_answer: None,
+            dns_owner: DnsOwner::Http,
+            ntp: NtpClient::new(),
             tcp: TcpConn::new(),
             recent_src_mac: None,
             http: HttpSession::new(),
@@ -298,16 +424,105 @@ impl NetStack {
             entropy_pool,
             entropy_counter: 0,
             wall_clock_unix: None,
+            wall_clock_tick: 0,
+            clock_source: ClockSource::None,
             logs: Vec::new(),
             rx_frames: 0,
             tx_frames: 0,
         }
     }
 
-    /// Set the current UTC time (seconds since the Unix epoch) for TLS
-    /// certificate validity checks.
-    pub fn set_wall_clock(&mut self, unix_secs: u64) {
+    /// Set the wall clock (UTC seconds since the Unix epoch) at `ticks` and
+    /// record where the time came from (CMOS RTC or NTP).
+    pub fn set_wall_clock_at(&mut self, unix_secs: u64, ticks: u64, source: ClockSource) {
         self.wall_clock_unix = Some(unix_secs);
+        self.wall_clock_tick = ticks;
+        self.clock_source = source;
+    }
+
+    /// Set the wall clock from the CMOS RTC at tick 0 (compatibility helper).
+    pub fn set_wall_clock(&mut self, unix_secs: u64) {
+        self.set_wall_clock_at(unix_secs, 0, ClockSource::Cmos);
+    }
+
+    /// Current UTC time extrapolated from the wall clock with PIT ticks.
+    pub fn current_unix(&self, ticks: u64) -> Option<u64> {
+        let base = self.wall_clock_unix?;
+        Some(base.saturating_add(ticks.saturating_sub(self.wall_clock_tick) / 100))
+    }
+
+    /// Wall clock with sub-second remainder in PIT ticks (0..100).
+    fn wall_clock_subsecond(&self, ticks: u64) -> Option<(u64, u32)> {
+        let base = self.wall_clock_unix?;
+        let elapsed = ticks.saturating_sub(self.wall_clock_tick);
+        Some((base.saturating_add(elapsed / 100), (elapsed % 100) as u32))
+    }
+
+    pub fn clock_source(&self) -> ClockSource {
+        self.clock_source
+    }
+
+    pub fn ntp_status(&self) -> NtpStatus {
+        NtpStatus {
+            state: self.ntp.state,
+            offset_ms: self.ntp.offset_ms,
+            delay_ms: self.ntp.delay_ms,
+            stratum: self.ntp.stratum,
+            server_ip: self.ntp.server_ip,
+            last_sync_tick: self.ntp.last_sync_tick,
+        }
+    }
+
+    pub fn ntp_server(&self) -> &str {
+        &self.ntp.server
+    }
+
+    pub fn ntp_error(&self) -> Option<&str> {
+        self.ntp.error.as_deref()
+    }
+
+    pub fn time_status(&self, ticks: u64) -> TimeStatus {
+        TimeStatus {
+            unix: self.current_unix(ticks),
+            source: self.clock_source,
+            ntp: self.ntp_status(),
+        }
+    }
+
+    /// Configure the NTP server hostname or literal IPv4 address. An empty
+    /// value is ignored; a change restarts synchronization on the next poll.
+    pub fn set_ntp_server(&mut self, server: &str) {
+        let server = server.trim();
+        if server.is_empty() || server.len() > 253 {
+            return;
+        }
+        if server != self.ntp.server {
+            self.cancel_ntp_dns();
+            self.ntp.server = server.to_string();
+            self.ntp.reset_query();
+            self.ntp.state = NtpState::Idle;
+            self.ntp.auto_started = false;
+        }
+    }
+
+    /// Ask for an immediate NTP synchronization. Returns false (and logs an
+    /// error) when the network is not online yet.
+    pub fn request_time_sync(&mut self, ticks: u64) -> bool {
+        if self.phase != NetPhase::Online {
+            self.ntp.state = NtpState::Failed;
+            self.ntp.error = Some("réseau indisponible".to_string());
+            self.push_log(true, "NTP erreur : réseau indisponible".to_string());
+            return false;
+        }
+        self.start_ntp_sync(ticks);
+        true
+    }
+
+    /// Test hook: prevent NTP from auto-starting on the next polls so mock
+    /// tests of other protocols see deterministic frames.
+    #[cfg(test)]
+    pub(crate) fn disable_auto_ntp(&mut self) {
+        self.ntp.auto_started = true;
     }
 
     /// Mix timing/hardware samples into the entropy pool used to derive TLS
@@ -364,6 +579,10 @@ impl NetStack {
             self.dhcp.xid = 0x1234_5678;
         }
         self.dhcp.last_sent = u64::MAX; // force an immediate first DISCOVER
+        self.cancel_ntp_dns();
+        self.ntp.reset_query();
+        self.ntp.state = NtpState::Idle;
+        self.ntp.auto_started = false;
         self.push_log(false, format!("DHCP : découverte (MAC {})", format_mac(mac, &mut TextBuf::<24>::new())));
     }
 
@@ -412,6 +631,7 @@ impl NetStack {
         }
         self.poll_dhcp(ticks, dev);
         self.poll_http(ticks, dev);
+        self.poll_ntp(ticks, dev);
     }
 
     // ---------------------------------------------------------------------
@@ -710,7 +930,7 @@ impl NetStack {
         }
 
         match proto {
-            IP_PROTO_UDP => self.on_udp(src, dst, payload, dev),
+            IP_PROTO_UDP => self.on_udp(src, dst, payload, ticks, dev),
             IP_PROTO_TCP => {
                 if dst == self.ip {
                     self.on_tcp(src, dst, payload, ticks, dev);
@@ -729,7 +949,14 @@ impl NetStack {
         ip == self.ip
     }
 
-    fn on_udp(&mut self, src_ip: Ipv4Addr, _dst_ip: Ipv4Addr, udp: &[u8], dev: &mut dyn NetDevice) {
+    fn on_udp(
+        &mut self,
+        src_ip: Ipv4Addr,
+        _dst_ip: Ipv4Addr,
+        udp: &[u8],
+        ticks: u64,
+        dev: &mut dyn NetDevice,
+    ) {
         if udp.len() < 8 {
             return;
         }
@@ -746,6 +973,8 @@ impl NetStack {
             // DNS response
             let _ = src_ip;
             self.on_dns(payload);
+        } else if src_port == ntp::NTP_PORT && dst_port == LOCAL_NTP_PORT {
+            self.on_ntp_response(src_ip, payload, ticks);
         }
     }
 
@@ -955,18 +1184,27 @@ impl NetStack {
     // DNS
     // ---------------------------------------------------------------------
 
-    fn start_dns_query(&mut self, host: &str) {
+    fn start_dns_query(&mut self, host: &str, owner: DnsOwner) {
         self.dns_next_id = self.dns_next_id.wrapping_add(1);
         if self.dns_next_id == 0 {
             self.dns_next_id = 1;
         }
         self.dns_id = self.dns_next_id;
+        self.dns_owner = owner;
         self.dns_active = true;
         self.dns_packet_sent = false;
         self.dns_sent_tick = 0;
         self.dns_tries = 0;
         self.dns_answer = None;
         let _ = host;
+    }
+
+    fn cancel_ntp_dns(&mut self) {
+        if self.dns_active && self.dns_owner == DnsOwner::Ntp {
+            self.dns_active = false;
+            self.dns_packet_sent = false;
+            self.dns_answer = None;
+        }
     }
 
     fn send_dns_query(&mut self, dev: &mut dyn NetDevice, host: &str, ticks: u64) -> bool {
@@ -1050,6 +1288,217 @@ impl NetStack {
             pos += rdlen;
         }
         self.dns_answer = Some(Err("DNS : aucune adresse IPv4"));
+    }
+
+    // ---------------------------------------------------------------------
+    // NTP (SNTP v4 client over UDP)
+    // ---------------------------------------------------------------------
+
+    fn start_ntp_sync(&mut self, ticks: u64) {
+        self.cancel_ntp_dns();
+        self.ntp.reset_query();
+        self.ntp.auto_started = true;
+        self.ntp.started_tick = ticks;
+        let server = self.ntp.server.clone();
+        if let Some(ip) = parse_ipv4(&server) {
+            self.ntp.resolved_ip = Some(ip);
+            self.ntp.server_ip = Some(ip);
+            self.ntp.state = NtpState::Requesting;
+        } else {
+            self.ntp.state = NtpState::Resolving;
+        }
+    }
+
+    fn ntp_fail(&mut self, msg: &str) {
+        self.cancel_ntp_dns();
+        self.ntp.state = NtpState::Failed;
+        self.ntp.packet_sent = false;
+        self.ntp.error = Some(msg.to_string());
+        self.push_log(true, format!("NTP erreur : {}", msg));
+    }
+
+    fn ntp_local_timestamp(&self, ticks: u64) -> u64 {
+        match self.wall_clock_subsecond(ticks) {
+            Some((secs, sub)) => {
+                ntp::unix_to_ntp(secs, ntp::ticks_to_fraction(sub as u64, 100))
+            }
+            // Without a wall clock the sample computation still yields the
+            // absolute server time because the local timestamp only acts as
+            // an arbitrary reference point.
+            None => ntp::unix_to_ntp(0, 0),
+        }
+    }
+
+    fn poll_ntp(&mut self, ticks: u64, dev: &mut dyn NetDevice) {
+        if self.phase != NetPhase::Online {
+            return;
+        }
+        if !self.ntp.auto_started {
+            self.start_ntp_sync(ticks);
+        } else if self.ntp.state == NtpState::Synced {
+            if let Some(last) = self.ntp.last_sync_tick {
+                if ticks.saturating_sub(last) >= NTP_RESYNC_TICKS {
+                    self.start_ntp_sync(ticks);
+                }
+            }
+        }
+        let state = self.ntp.state;
+        if state != NtpState::Resolving && state != NtpState::Requesting {
+            return;
+        }
+        if ticks.saturating_sub(self.ntp.started_tick) > NTP_TIMEOUT_TICKS {
+            self.ntp_fail("délai d’attente dépassé");
+            return;
+        }
+        match state {
+            NtpState::Resolving => self.poll_ntp_resolving(ticks, dev),
+            NtpState::Requesting => self.poll_ntp_requesting(ticks, dev),
+            _ => {}
+        }
+    }
+
+    fn poll_ntp_resolving(&mut self, ticks: u64, dev: &mut dyn NetDevice) {
+        if self.dns_active && self.dns_owner != DnsOwner::Ntp {
+            return; // HTTP owns the shared DNS state; wait for it.
+        }
+        if self.dns_active {
+            if let Some(answer) = self.dns_answer.take() {
+                self.dns_active = false;
+                self.dns_packet_sent = false;
+                match answer {
+                    Ok(ip) => {
+                        self.ntp.resolved_ip = Some(ip);
+                        self.ntp.server_ip = Some(ip);
+                        self.ntp.state = NtpState::Requesting;
+                        self.ntp.request_ts = 0;
+                        self.ntp.packet_sent = false;
+                        self.ntp.sent_tick = 0;
+                        self.ntp.tries = 0;
+                        self.push_log(
+                            false,
+                            format!(
+                                "DNS : {} → {}",
+                                self.ntp.server,
+                                ip.format(&mut TextBuf::<20>::new())
+                            ),
+                        );
+                    }
+                    Err(msg) => {
+                        let cleaned = msg.strip_prefix("DNS : ").unwrap_or(msg);
+                        self.ntp_fail(cleaned);
+                    }
+                }
+                return;
+            }
+            if !self.dns_packet_sent {
+                if self.resolve_mac(self.dns, ticks, dev).is_none() {
+                    return;
+                }
+                let host = self.ntp.server.clone();
+                if self.send_dns_query(dev, &host, ticks) {
+                    self.dns_packet_sent = true;
+                    self.dns_tries = self.dns_tries.saturating_add(1);
+                }
+            } else if ticks.saturating_sub(self.dns_sent_tick) >= DNS_RETRY_TICKS {
+                if self.dns_tries >= DNS_MAX_TRIES {
+                    self.ntp_fail("résolution DNS impossible");
+                    return;
+                }
+                self.dns_packet_sent = false;
+            }
+            return;
+        }
+        let host = self.ntp.server.clone();
+        self.start_dns_query(&host, DnsOwner::Ntp);
+    }
+
+    fn poll_ntp_requesting(&mut self, ticks: u64, dev: &mut dyn NetDevice) {
+        let Some(server_ip) = self.ntp.resolved_ip else {
+            self.ntp_fail("adresse du serveur inconnue");
+            return;
+        };
+        if self.ntp.packet_sent && ticks.saturating_sub(self.ntp.sent_tick) >= NTP_RETRY_TICKS {
+            if self.ntp.tries >= NTP_MAX_TRIES {
+                self.ntp_fail("le serveur ne répond pas");
+                return;
+            }
+            self.ntp.packet_sent = false;
+        }
+        if !self.ntp.packet_sent {
+            if self.ntp.tries > 0 && ticks.saturating_sub(self.ntp.sent_tick) < NTP_RETRY_TICKS {
+                return;
+            }
+            if self.resolve_mac(server_ip, ticks, dev).is_none() {
+                return;
+            }
+            let ts = self.ntp_local_timestamp(ticks);
+            let req = ntp::build_request(ts);
+            self.ntp.tries = self.ntp.tries.saturating_add(1);
+            self.ntp.sent_tick = ticks;
+            if self.send_udp(dev, self.ip, server_ip, LOCAL_NTP_PORT, ntp::NTP_PORT, &req) {
+                self.ntp.request_ts = ts;
+                self.ntp.packet_sent = true;
+            } else if self.ntp.tries >= NTP_MAX_TRIES {
+                self.ntp_fail("envoi de la requête impossible");
+            }
+        }
+    }
+
+    fn on_ntp_response(&mut self, src_ip: Ipv4Addr, payload: &[u8], ticks: u64) {
+        if self.ntp.state != NtpState::Requesting || !self.ntp.packet_sent {
+            return;
+        }
+        if self.ntp.resolved_ip != Some(src_ip) {
+            return;
+        }
+        let decoded = match ntp::decode_response(payload, self.ntp.request_ts) {
+            Ok(d) => d,
+            Err(ntp::NtpError::OriginateMismatch) => return, // stale reply
+            Err(e) => {
+                let cleaned = e.message().strip_prefix("NTP : ").unwrap_or(e.message());
+                self.ntp_fail(cleaned);
+                return;
+            }
+        };
+        let rtt = ticks.saturating_sub(self.ntp.sent_tick);
+        let Some(sample) = ntp::compute_sample(
+            self.ntp.request_ts,
+            rtt,
+            100,
+            decoded.receive_ts,
+            decoded.transmit_ts,
+        ) else {
+            self.ntp_fail("horodatage du serveur invalide");
+            return;
+        };
+        if !(ntp::MIN_PLAUSIBLE_UNIX..=ntp::MAX_PLAUSIBLE_UNIX).contains(&sample.unix_secs) {
+            self.ntp_fail("heure du serveur incohérente");
+            return;
+        }
+        self.set_wall_clock_at(sample.unix_secs, ticks, ClockSource::Ntp);
+        self.ntp.state = NtpState::Synced;
+        self.ntp.packet_sent = false;
+        self.ntp.last_sync_tick = Some(ticks);
+        self.ntp.offset_ms = sample.offset_ms;
+        self.ntp.delay_ms = sample.delay_ms;
+        self.ntp.stratum = decoded.stratum;
+        self.ntp.error = None;
+        let (y, mo, d, h, mi, s) = crate::util::utc_from_unix(sample.unix_secs);
+        let msg = format!(
+            "NTP : heure synchronisée avec {} ({}) — {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC (strate {}, décalage {:+} ms, délai {} ms)",
+            self.ntp.server,
+            src_ip.format(&mut TextBuf::<20>::new()),
+            y,
+            mo,
+            d,
+            h,
+            mi,
+            s,
+            decoded.stratum,
+            sample.offset_ms,
+            sample.delay_ms
+        );
+        self.push_log(false, msg);
     }
 
     // ---------------------------------------------------------------------
@@ -1222,6 +1671,7 @@ impl NetStack {
         self.http.redirects = 0;
         self.http.started_tick = ticks;
         self.http.last_activity_tick = ticks;
+        self.dns_owner = DnsOwner::Http;
         self.dns_active = false;
         self.dns_packet_sent = false;
         self.dns_answer = None;
@@ -1298,29 +1748,37 @@ impl NetStack {
             self.http.last_activity_tick = ticks;
             return;
         }
-        if let Some(answer) = self.dns_answer.take() {
+        // HTTP requests have priority over NTP for the shared DNS state.
+        if self.dns_active && self.dns_owner != DnsOwner::Http {
             self.dns_active = false;
-            match answer {
-                Ok(ip) => {
-                    self.http.resolved_ip = Some(ip);
-                    self.http.state = HttpState::Connecting;
-                    self.http.last_activity_tick = ticks;
-                    self.push_log(
-                        false,
-                        format!(
-                            "DNS : {} → {}",
-                            self.http.host,
-                            ip.format(&mut TextBuf::<20>::new())
-                        ),
-                    );
+            self.dns_packet_sent = false;
+            self.dns_answer = None;
+        }
+        if self.dns_owner == DnsOwner::Http {
+            if let Some(answer) = self.dns_answer.take() {
+                self.dns_active = false;
+                match answer {
+                    Ok(ip) => {
+                        self.http.resolved_ip = Some(ip);
+                        self.http.state = HttpState::Connecting;
+                        self.http.last_activity_tick = ticks;
+                        self.push_log(
+                            false,
+                            format!(
+                                "DNS : {} → {}",
+                                self.http.host,
+                                ip.format(&mut TextBuf::<20>::new())
+                            ),
+                        );
+                    }
+                    Err(msg) => self.http_fail(ticks, msg),
                 }
-                Err(msg) => self.http_fail(ticks, msg),
+                return;
             }
-            return;
         }
         if !self.dns_active {
             let host = self.http.host.clone();
-            self.start_dns_query(&host);
+            self.start_dns_query(&host, DnsOwner::Http);
         }
         if !self.dns_packet_sent {
             if self.resolve_mac(self.dns, ticks, dev).is_none() {
@@ -1329,7 +1787,7 @@ impl NetStack {
             let host = self.http.host.clone();
             if self.send_dns_query(dev, &host, ticks) {
                 self.dns_packet_sent = true;
-                self.dns_tries = 1;
+                self.dns_tries = self.dns_tries.saturating_add(1);
             }
         } else if ticks.saturating_sub(self.dns_sent_tick) >= DNS_RETRY_TICKS {
             if self.dns_tries >= DNS_MAX_TRIES {
@@ -1337,8 +1795,6 @@ impl NetStack {
                 return;
             }
             self.dns_packet_sent = false;
-            // The next poll sends immediately; count the attempt when it goes out.
-            self.dns_tries = self.dns_tries.saturating_add(1);
         }
     }
 
@@ -1415,7 +1871,7 @@ impl NetStack {
         self.http.last_activity_tick = ticks;
         self.tcp.last_sent = ticks;
         if self.http.tls {
-            let Some(now) = self.wall_clock_unix else {
+            let Some(now) = self.current_unix(ticks) else {
                 self.http_fail(ticks, "Horloge système indisponible pour vérifier le certificat HTTPS");
                 return;
             };
@@ -1462,11 +1918,12 @@ impl NetStack {
             return;
         }
         if self.tls.is_established() && !self.tls_request_sent {
+            let profile = self.tls.profile();
             let summary = match self.tls.verified_chain() {
                 Some(chain) if !chain.anchor_cn.is_empty() => {
-                    format!("{} · {}", TLS_PROFILE, chain.anchor_cn)
+                    format!("{} · {}", profile, chain.anchor_cn)
                 }
-                _ => TLS_PROFILE.to_string(),
+                _ => profile.to_string(),
             };
             let request = self.http_request_bytes();
             if let Err(err) = self.tls.queue_application(request.as_bytes()) {
@@ -1583,8 +2040,11 @@ impl NetStack {
                     self.tcp.active = false;
                     self.tls = TlsClient::new();
                     self.tls_request_sent = false;
-                    self.dns_active = false;
-                    self.dns_answer = None;
+                    if self.dns_owner == DnsOwner::Http {
+                        self.dns_active = false;
+                        self.dns_packet_sent = false;
+                        self.dns_answer = None;
+                    }
                     self.push_log(false, format!("Redirection {} → {}", old_url, self.http.url));
                 }
                 Err(err) => self.http_fail(ticks, err.message()),
@@ -1676,7 +2136,11 @@ impl NetStack {
         self.http.last_activity_tick = ticks;
         self.tcp.active = false;
         self.tcp.state = TcpState::Closed;
-        self.dns_active = false;
+        if self.dns_owner == DnsOwner::Http {
+            self.dns_active = false;
+            self.dns_packet_sent = false;
+            self.dns_answer = None;
+        }
         let scheme = if self.http.tls { "HTTPS" } else { "HTTP" };
         self.push_log(true, format!("{} erreur : {}", scheme, msg));
     }
@@ -1883,6 +2347,7 @@ mod tests {
         let mut stack = NetStack::new();
         let mut dev = MockDev::new();
         stack.attach(client, 0);
+        stack.disable_auto_ntp();
         assert!(stack.is_present());
         stack.poll(0, &mut dev);
         assert_eq!(dev.tx.len(), 1, "discover frame");
@@ -2010,6 +2475,7 @@ mod tests {
         let mut stack = NetStack::new();
         let mut dev = MockDev::new();
         stack.attach(client, 0);
+        stack.disable_auto_ntp();
         stack.phase = NetPhase::Online;
         stack.ip = client_ip;
         stack.netmask = Ipv4Addr::new(255, 255, 255, 0);
@@ -2067,5 +2533,315 @@ mod tests {
         let syn2 = dev.tx.last().unwrap();
         let port2 = be16(syn2, 34);
         assert_ne!(port1, port2, "redirect must use a new ephemeral port");
+    }
+
+    fn udp_payload(frame: &[u8]) -> (u16, u16, Vec<u8>) {
+        let ihl = ((frame[14] & 0x0f) as usize) * 4;
+        let udp = 14 + ihl;
+        let src = be16(frame, udp);
+        let dst = be16(frame, udp + 2);
+        let len = be16(frame, udp + 4) as usize;
+        (src, dst, frame[udp + 8..udp + len].to_vec())
+    }
+
+    fn dns_query_name(query: &[u8]) -> String {
+        let mut name = String::new();
+        let mut pos = 12usize;
+        loop {
+            let len = query[pos] as usize;
+            pos += 1;
+            if len == 0 {
+                break;
+            }
+            if !name.is_empty() {
+                name.push('.');
+            }
+            name.push_str(core::str::from_utf8(&query[pos..pos + len]).unwrap());
+            pos += len;
+        }
+        name
+    }
+
+    fn dns_response(query: &[u8], ip: [u8; 4]) -> Vec<u8> {
+        let mut r = Vec::new();
+        r.extend_from_slice(&query[0..2]); // transaction id
+        r.extend_from_slice(&0x8180u16.to_be_bytes());
+        r.extend_from_slice(&1u16.to_be_bytes());
+        r.extend_from_slice(&1u16.to_be_bytes());
+        r.extend_from_slice(&0u16.to_be_bytes());
+        r.extend_from_slice(&0u16.to_be_bytes());
+        let mut pos = 12usize;
+        loop {
+            let len = query[pos] as usize;
+            pos += 1;
+            if len == 0 {
+                break;
+            }
+            pos += len;
+        }
+        pos += 4; // qtype + qclass
+        r.extend_from_slice(&query[12..pos]);
+        r.extend_from_slice(&[0xc0, 0x0c]); // pointer to question name
+        r.extend_from_slice(&1u16.to_be_bytes()); // A
+        r.extend_from_slice(&1u16.to_be_bytes()); // IN
+        r.extend_from_slice(&60u32.to_be_bytes());
+        r.extend_from_slice(&4u16.to_be_bytes());
+        r.extend_from_slice(&ip);
+        r
+    }
+
+    fn ntp_reply_frame(
+        src_mac: MacAddr,
+        dst_mac: MacAddr,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        stratum: u8,
+        originate: u64,
+        receive: u64,
+        transmit: u64,
+    ) -> Vec<u8> {
+        let mut p = [0u8; 48];
+        p[0] = 0x24; // LI 0, VN 4, mode 4 (server)
+        p[1] = stratum;
+        p[24..32].copy_from_slice(&originate.to_be_bytes());
+        p[32..40].copy_from_slice(&receive.to_be_bytes());
+        p[40..48].copy_from_slice(&transmit.to_be_bytes());
+        ipv4_frame(
+            src_mac,
+            dst_mac,
+            src_ip,
+            dst_ip,
+            IP_PROTO_UDP,
+            &udp_datagram(123, LOCAL_NTP_PORT, &p),
+        )
+    }
+
+    #[test]
+    fn ntp_syncs_clock_through_dns_and_udp() {
+        let client = MacAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let gw_mac = MacAddr([0x52, 0x54, 0x00, 0x12, 0x35, 0x56]);
+        let dns_mac = MacAddr([0x52, 0x54, 0x00, 0x12, 0x36, 0x56]);
+        let client_ip = Ipv4Addr::new(10, 0, 2, 15);
+        let gw_ip = Ipv4Addr::new(10, 0, 2, 2);
+        let dns_ip = Ipv4Addr::new(10, 0, 2, 3);
+        let ntp_ip = Ipv4Addr::new(203, 0, 113, 5);
+        const T0: u64 = 1_798_545_600; // 2026-12-29 12:00:00 UTC
+
+        let mut stack = NetStack::new();
+        let mut dev = MockDev::new();
+        stack.attach(client, 0);
+        stack.phase = NetPhase::Online;
+        stack.ip = client_ip;
+        stack.netmask = Ipv4Addr::new(255, 255, 255, 0);
+        stack.gateway = gw_ip;
+        stack.dns = dns_ip;
+        // Local CMOS clock is far behind (2023) so the sync jump is visible.
+        stack.set_wall_clock_at(1_700_000_000, 0, ClockSource::Cmos);
+        dev.push_rx(arp_reply_frame(gw_mac, gw_ip, client, client_ip));
+        dev.push_rx(arp_reply_frame(dns_mac, dns_ip, client, client_ip));
+
+        // Tick 1: auto-start marks the NTP client as resolving its server.
+        stack.poll(1, &mut dev);
+        assert_eq!(stack.ntp_status().state, NtpState::Resolving);
+        // Tick 2: DNS query for pool.ntp.org is sent.
+        stack.poll(2, &mut dev);
+        let (src_port, dst_port, query) = udp_payload(dev.tx.last().unwrap());
+        assert_eq!(src_port, LOCAL_DNS_PORT);
+        assert_eq!(dst_port, 53);
+        assert_eq!(dns_query_name(&query), "pool.ntp.org");
+        let dns_reply = dns_response(&query, ntp_ip.0);
+        dev.push_rx(ipv4_frame(
+            dns_mac,
+            client,
+            dns_ip,
+            client_ip,
+            IP_PROTO_UDP,
+            &udp_datagram(53, LOCAL_DNS_PORT, &dns_reply),
+        ));
+
+        // Tick 3: answer consumed, client moves to the UDP request phase.
+        stack.poll(3, &mut dev);
+        assert_eq!(stack.ntp_status().state, NtpState::Requesting);
+        // Tick 4: SNTP request sent to port 123 from the local NTP port.
+        stack.poll(4, &mut dev);
+        let tx = dev.tx.last().unwrap().clone();
+        let (src_port, dst_port, req) = udp_payload(&tx);
+        assert_eq!(src_port, LOCAL_NTP_PORT);
+        assert_eq!(dst_port, 123);
+        assert_eq!(req.len(), 48);
+        assert_eq!(req[0], 0x23);
+        let originate = u64::from_be_bytes(req[40..48].try_into().unwrap());
+
+        let rx_ts = ntp::unix_to_ntp(T0, 0x4000_0000);
+        dev.push_rx(ntp_reply_frame(
+            gw_mac, client, ntp_ip, client_ip, 2, originate, rx_ts, rx_ts,
+        ));
+        stack.poll(5, &mut dev);
+        let status = stack.ntp_status();
+        assert_eq!(status.state, NtpState::Synced, "err={:?}", stack.ntp_error());
+        assert_eq!(status.stratum, 2);
+        assert_eq!(status.server_ip, Some(ntp_ip));
+        assert_eq!(status.last_sync_tick, Some(5));
+        assert!(
+            (98_545_600_200..=98_545_600_210).contains(&status.offset_ms),
+            "offset_ms={}",
+            status.offset_ms
+        );
+        assert_eq!(status.delay_ms, 10);
+        assert_eq!(stack.clock_source(), ClockSource::Ntp);
+        assert_eq!(stack.current_unix(5), Some(T0));
+        assert_eq!(stack.current_unix(105), Some(T0 + 1));
+        let logs = stack.drain_logs();
+        assert!(
+            logs.iter().any(|l| !l.error && l.text.contains("NTP : heure synchronisée")),
+            "logs={:?}",
+            logs.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(stack.time_status(5).source, ClockSource::Ntp);
+    }
+
+    #[test]
+    fn ntp_literal_server_retries_then_fails() {
+        let client = MacAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let gw_mac = MacAddr([0x52, 0x54, 0x00, 0x12, 0x35, 0x56]);
+        let client_ip = Ipv4Addr::new(10, 0, 2, 15);
+        let gw_ip = Ipv4Addr::new(10, 0, 2, 2);
+        let mut stack = NetStack::new();
+        let mut dev = MockDev::new();
+        stack.attach(client, 0);
+        assert!(!stack.request_time_sync(0), "offline sync must fail");
+        stack.phase = NetPhase::Online;
+        stack.ip = client_ip;
+        stack.netmask = Ipv4Addr::new(255, 255, 255, 0);
+        stack.gateway = gw_ip;
+        stack.dns = Ipv4Addr::new(10, 0, 2, 3);
+        stack.set_ntp_server("10.0.2.2");
+        dev.push_rx(arp_reply_frame(gw_mac, gw_ip, client, client_ip));
+
+        // Auto-start resolves a literal IPv4 server without DNS.
+        stack.poll(0, &mut dev);
+        assert_eq!(stack.ntp_status().state, NtpState::Requesting);
+        let mut sends = 0;
+        for t in [1u64, 301, 601] {
+            stack.poll(t, &mut dev);
+            let tx = dev.tx.last().unwrap().clone();
+            let (src, dst, req) = udp_payload(&tx);
+            if src == LOCAL_NTP_PORT && dst == 123 {
+                assert_eq!(req[0], 0x23);
+                sends += 1;
+            }
+        }
+        assert_eq!(sends, 3, "three NTP attempts");
+        // After the third attempt expires the client reports a failure.
+        stack.poll(901, &mut dev);
+        let status = stack.ntp_status();
+        assert_eq!(status.state, NtpState::Failed);
+        assert_eq!(stack.ntp_error(), Some("le serveur ne répond pas"));
+        let logs = stack.drain_logs();
+        assert!(
+            logs.iter().any(|l| l.error && l.text.contains("NTP erreur : le serveur ne répond pas")),
+            "logs={:?}",
+            logs.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn ntp_dns_retries_then_fails() {
+        let client = MacAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let dns_mac = MacAddr([0x52, 0x54, 0x00, 0x12, 0x36, 0x56]);
+        let client_ip = Ipv4Addr::new(10, 0, 2, 15);
+        let dns_ip = Ipv4Addr::new(10, 0, 2, 3);
+        let mut stack = NetStack::new();
+        let mut dev = MockDev::new();
+        stack.attach(client, 0);
+        stack.phase = NetPhase::Online;
+        stack.ip = client_ip;
+        stack.netmask = Ipv4Addr::new(255, 255, 255, 0);
+        stack.gateway = Ipv4Addr::new(10, 0, 2, 2);
+        stack.dns = dns_ip;
+        dev.push_rx(arp_reply_frame(dns_mac, dns_ip, client, client_ip));
+
+        // Tick 1 auto-starts NTP; tick 2 sends the first DNS query.
+        stack.poll(1, &mut dev);
+        assert_eq!(stack.ntp_status().state, NtpState::Resolving);
+        let mut queries = 0;
+        for t in [2u64, 153, 304, 455] {
+            stack.poll(t, &mut dev);
+            let (src, dst, query) = udp_payload(dev.tx.last().unwrap());
+            assert_eq!((src, dst), (LOCAL_DNS_PORT, 53));
+            assert_eq!(dns_query_name(&query), "pool.ntp.org");
+            queries += 1;
+            if t != 455 {
+                stack.poll(t + 150, &mut dev); // retry timer expires
+            }
+        }
+        assert_eq!(queries, 4, "four DNS attempts");
+        stack.poll(605, &mut dev);
+        assert_eq!(stack.ntp_status().state, NtpState::Failed);
+        assert_eq!(stack.ntp_error(), Some("résolution DNS impossible"));
+    }
+
+    #[test]
+    fn http_dns_takes_priority_over_ntp_dns() {
+        let client = MacAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let gw_mac = MacAddr([0x52, 0x54, 0x00, 0x12, 0x35, 0x56]);
+        let dns_mac = MacAddr([0x52, 0x54, 0x00, 0x12, 0x36, 0x56]);
+        let client_ip = Ipv4Addr::new(10, 0, 2, 15);
+        let gw_ip = Ipv4Addr::new(10, 0, 2, 2);
+        let dns_ip = Ipv4Addr::new(10, 0, 2, 3);
+        let mut stack = NetStack::new();
+        let mut dev = MockDev::new();
+        stack.attach(client, 0);
+        stack.phase = NetPhase::Online;
+        stack.ip = client_ip;
+        stack.netmask = Ipv4Addr::new(255, 255, 255, 0);
+        stack.gateway = gw_ip;
+        stack.dns = dns_ip;
+        dev.push_rx(arp_reply_frame(gw_mac, gw_ip, client, client_ip));
+        dev.push_rx(arp_reply_frame(dns_mac, dns_ip, client, client_ip));
+
+        // NTP starts resolving pool.ntp.org.
+        stack.poll(1, &mut dev);
+        stack.poll(2, &mut dev);
+        let (_, dst, query) = udp_payload(dev.tx.last().unwrap());
+        assert_eq!(dst, 53);
+        assert_eq!(dns_query_name(&query), "pool.ntp.org");
+
+        // An HTTP request needing DNS cancels the NTP query and sends its own.
+        stack.request("http://example.test/", 10);
+        stack.poll(10, &mut dev);
+        let (src, dst, query) = udp_payload(dev.tx.last().unwrap());
+        assert_eq!((src, dst), (LOCAL_DNS_PORT, 53));
+        assert_eq!(dns_query_name(&query), "example.test");
+        assert_eq!(stack.ntp_status().state, NtpState::Resolving);
+        let answer = dns_response(&query, [10, 0, 2, 2]);
+        dev.push_rx(ipv4_frame(
+            dns_mac,
+            client,
+            dns_ip,
+            client_ip,
+            IP_PROTO_UDP,
+            &udp_datagram(53, LOCAL_DNS_PORT, &answer),
+        ));
+        let tx_before = dev.tx.len();
+        stack.poll(11, &mut dev);
+        // HTTP consumed the DNS answer; NTP must not have stolen it and only
+        // starts its own query afterwards (sent on the next poll).
+        assert_ne!(stack.http.state, HttpState::Resolving);
+        assert_eq!(stack.http.error, None);
+        assert_eq!(dev.tx.len(), tx_before, "no immediate NTP transmission");
+        stack.poll(12, &mut dev);
+        // The TCP ARP/SYN may precede the NTP DNS query on later polls; look
+        // for the DNS query in the frames emitted at tick 12.
+        let mut saw_ntp_query = false;
+        for frame in &dev.tx[tx_before..] {
+            if frame[14 + 9] == IP_PROTO_UDP {
+                let (_, dst, query) = udp_payload(frame);
+                if dst == 53 && dns_query_name(&query) == "pool.ntp.org" {
+                    saw_ntp_query = true;
+                }
+            }
+        }
+        assert!(saw_ntp_query, "NTP restarts its DNS query");
     }
 }

@@ -68,6 +68,34 @@ pub fn format_uptime(ticks: u64, out: &mut TextBuf<32>) -> &str {
     out.as_str()
 }
 
+/// Format a Unix timestamp as a UTC `YYYY-MM-DD HH:MM:SS` string.
+pub fn format_utc_datetime(unix: u64, out: &mut TextBuf<32>) -> &str {
+    let (year, month, day, hour, minute, second) = utc_from_unix(unix);
+    out.clear();
+    let _ = write!(
+        out,
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year, month, day, hour, minute, second
+    );
+    out.as_str()
+}
+
+/// Format a Unix timestamp as a UTC `HH:MM:SS` string.
+pub fn format_utc_hms(unix: u64, out: &mut TextBuf<16>) -> &str {
+    let (_, _, _, hour, minute, second) = utc_from_unix(unix);
+    out.clear();
+    let _ = write!(out, "{:02}:{:02}:{:02}", hour, minute, second);
+    out.as_str()
+}
+
+/// Format a Unix timestamp as a UTC `HH:MM` string.
+pub fn format_utc_hm(unix: u64, out: &mut TextBuf<16>) -> &str {
+    let (_, _, _, hour, minute, _) = utc_from_unix(unix);
+    out.clear();
+    let _ = write!(out, "{:02}:{:02}", hour, minute);
+    out.as_str()
+}
+
 /// Convert a UTC civil date and time to Unix seconds (1970-01-01 00:00:00).
 /// Out-of-range fields return `None`.
 pub fn unix_time_from_utc(
@@ -172,6 +200,23 @@ mod tests {
         assert_eq!(format_uptime(366_100, &mut b), "01:01:01");
         assert_eq!(format_bytes(2048, &mut b), "2.0 KiB");
         assert_eq!(format_bytes(512, &mut b), "512 o");
+    }
+
+    #[test]
+    fn utc_formatting_round_trip() {
+        // 2026-12-29 12:00:00 UTC
+        const T: u64 = 1_798_545_600;
+        let mut dt = TextBuf::<32>::new();
+        assert_eq!(format_utc_datetime(T, &mut dt), "2026-12-29 12:00:00");
+        let mut hms = TextBuf::<16>::new();
+        assert_eq!(format_utc_hms(T, &mut hms), "12:00:00");
+        let mut hm = TextBuf::<16>::new();
+        assert_eq!(format_utc_hm(T, &mut hm), "12:00");
+        assert_eq!(utc_from_unix(T), (2026, 12, 29, 12, 0, 0));
+        assert_eq!(unix_time_from_utc(2026, 12, 29, 12, 0, 0), Some(T));
+        // Epoch and leap day.
+        assert_eq!(utc_from_unix(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(unix_time_from_utc(2024, 2, 29, 0, 0, 0), Some(1_709_164_800));
     }
 
     #[test]

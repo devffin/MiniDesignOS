@@ -1,6 +1,6 @@
 [package]
 name = "minidesignos"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 authors = ["MiniDesignOS Contributors"]
 description = "A tiny, design-first x86_64 operating system with a homemade kernel"

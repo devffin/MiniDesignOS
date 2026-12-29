@@ -15,8 +15,16 @@
   <div class="sheet">
     <h1>Vous avez suivi un lien</h1>
     <p>Le clic sur un lien résout l'adresse relative par rapport à la page courante, démarre une nouvelle requête HTTP et remplace le document affiché.</p>
-    <p>Cette seconde page utilise un thème sombre déclaré en CSS, indépendant du thème clair ou sombre de la fenêtre.</p>
+    <p>Cette seconde page utilise un thème sombre déclaré en CSS, indépendant du thème clair ou sombre de la fenêtre. Son script intégré a initialisé le compteur ci-dessous au chargement.</p>
+    <p><button id="p2-btn" style="background:#bc4529;color:#ffffff;border:0;border-radius:6px;padding:7px 12px;font-size:13px">Cliquer</button> <span id="p2-out" style="color:#f0a07e">0 clic</span></p>
     <p><a href="/">Revenir à l'accueil</a></p>
   </div>
+  <script>
+    var p2Clicks = 0;
+    document.getElementById("p2-btn").addEventListener("click", function () {
+      p2Clicks++;
+      document.getElementById("p2-out").textContent = p2Clicks + (p2Clicks > 1 ? " clics" : " clic");
+    });
+  </script>
 </body>
 </html>

@@ -289,3 +289,24 @@ pub fn link_at<'a>(layout: &'a Layout, x: i32, y: i32) -> Option<&'a str> {
     }
     None
 }
+
+/// Find the element node under a document-coordinate point (topmost painted
+/// box wins). Used to route click events to DOM handlers.
+pub fn element_at(layout: &Layout, x: i32, y: i32) -> Option<super::dom::NodeId> {
+    for b in layout.boxes.iter().rev() {
+        if b.rect.w > 0 && b.rect.h > 0 && b.node != 0 && b.rect.contains(x, y) {
+            return Some(b.node);
+        }
+    }
+    None
+}
+
+/// Find the link node under a document-coordinate point.
+pub fn link_node_at(layout: &Layout, x: i32, y: i32) -> Option<super::dom::NodeId> {
+    for link in layout.links.iter().rev() {
+        if link.rect.contains(x, y) && link.node != 0 {
+            return Some(link.node);
+        }
+    }
+    None
+}

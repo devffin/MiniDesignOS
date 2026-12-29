@@ -88,6 +88,45 @@ pub fn run() -> usize {
     );
     checks += 1;
 
+    // 3b-bis. JavaScript runtime: inline script, DOM mutation, click event,
+    // layout of the mutated DOM and recursion guard stack usage.
+    {
+        use minidesignos::web::dom::parse_html;
+        use minidesignos::web::js::JsRuntime;
+        use minidesignos::web::{render_dom, DomStore};
+        let dom = DomStore::new(parse_html(
+            "<html><body><div id=\"out\">0</div><button id=\"b\" onclick=\"inc()\">+</button>\
+             <script>var n = 0; function inc() { n++; document.getElementById('out').textContent = 'Clicks: ' + n; }</script>\
+             </body></html>",
+        ));
+        let mut rt = JsRuntime::new(dom.clone(), "http://localhost/");
+        let report = rt.run_document_scripts();
+        assert_eq!(report.scripts, 1);
+        assert_eq!(report.errors, 0);
+        let button = dom.borrow().get_element_by_id("b").expect("button");
+        let res = rt.dispatch_event(button, "click", 0, 0);
+        assert_eq!(res.invoked, 1);
+        assert!(!res.default_prevented);
+        let text = dom
+            .borrow()
+            .get_element_by_id("out")
+            .map(|id| dom.borrow().text_content(id))
+            .unwrap_or_default();
+        assert_eq!(text.as_str(), "Clicks: 1");
+        let layout = render_dom(&dom.borrow(), 400, 300);
+        assert!(layout.boxes.iter().any(|b| matches!(
+            &b.kind,
+            minidesignos::web::layout::PaintKind::Text { text, .. } if text == "Clicks:"
+        )));
+        assert!(rt
+            .run_source("function depth(n) { return n <= 0 ? 0 : depth(n - 1) + 1; } var ok = depth(40) === 40;")
+            .is_ok());
+        assert!(rt
+            .run_source("function inf(n) { return inf(n + 1); } inf(0);")
+            .is_err());
+        checks += 1;
+    }
+
     // 3c. TLS building blocks: SHA-256, X25519, AES-128-GCM and root store.
     {
         use minidesignos::net::crypto::aes_gcm::Aes128Gcm;

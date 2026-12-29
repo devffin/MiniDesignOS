@@ -9,9 +9,10 @@ use crate::gfx::theme::Theme;
 use crate::gfx::widgets::{self, ButtonStyle, Widget};
 // (Theme is part of the view signature so the reader can follow future tokens.)
 use crate::input::{KeyCode, KeyEvent};
-use crate::net::http::{resolve_href, parse_url, BlockKind, HttpState};
+use crate::net::http::{parse_url, resolve_href, BlockKind, HttpState};
 use crate::net::{NetPhase, NetStack};
 use crate::web;
+use crate::web::js::JsRuntime;
 use crate::wm::{AppContext, Command};
 use alloc::format;
 use alloc::rc::Rc;
@@ -23,8 +24,16 @@ const QUICK_URL: &str = "https://example.com/";
 const PAGE_MARGIN: i32 = 16;
 
 struct CachedLayout {
-    key: (u64, usize, i32, i32),
+    key: (u64, u64, i32, i32),
     layout: Rc<web::Layout>,
+}
+
+/// Per-document JavaScript state: the shared DOM handle (mutated by scripts)
+/// and the runtime that keeps globals and event listeners alive across clicks.
+struct PageScripts {
+    generation: u64,
+    dom: web::DomHandle,
+    runtime: JsRuntime,
 }
 
 pub struct BrowserApp {
@@ -35,6 +44,10 @@ pub struct BrowserApp {
     layout_cache: RefCell<Option<CachedLayout>>,
     /// Reading viewport in the coordinates passed to `view` (updated on paint).
     reading_rect: Cell<Rect>,
+    scripts: RefCell<Option<PageScripts>>,
+    /// Serial markers queued from `view` (which has no logging callback) and
+    /// flushed on the next key or click event.
+    pending_logs: RefCell<Vec<String>>,
 }
 
 impl BrowserApp {
@@ -46,17 +59,93 @@ impl BrowserApp {
             seen_generation: Cell::new(0),
             layout_cache: RefCell::new(None),
             reading_rect: Cell::new(Rect::new(0, 0, 0, 0)),
+            scripts: RefCell::new(None),
+            pending_logs: RefCell::new(Vec::new()),
         }
     }
 
-    fn layout_for(&self, html: &str, generation: u64, w: i32, h: i32) -> Rc<web::Layout> {
-        let key = (generation, html.len(), w.max(1), h.max(1));
-        if let Some(cached) = self.layout_cache.borrow().as_ref() {
-            if cached.key == key {
-                return cached.layout.clone();
-            }
+    fn queue_log(&self, line: &str) {
+        let mut logs = self.pending_logs.borrow_mut();
+        if logs.len() < 24 {
+            logs.push(line.to_string());
         }
-        let layout = Rc::new(web::render_document(html, key.2, key.3));
+    }
+
+    fn flush_pending_logs(&self, log: fn(&str)) {
+        let logs: Vec<String> = core::mem::take(&mut *self.pending_logs.borrow_mut());
+        for line in logs {
+            log(&line);
+        }
+    }
+
+    /// Create the DOM + JS runtime for a freshly loaded HTML page and execute
+    /// its inline scripts once. Subsequent frames reuse the same runtime so
+    /// variables and event listeners survive between clicks.
+    fn ensure_scripts(&self, net: &NetStack, viewport_w: i32, viewport_h: i32) {
+        let http = &net.http;
+        let Some(html) = http.page.as_ref().and_then(|p| p.html.as_ref()) else {
+            return;
+        };
+        let current = {
+            let st = self.scripts.borrow();
+            match st.as_ref() {
+                Some(s) => Some(s.generation),
+                None => None,
+            }
+        };
+        if current == Some(http.generation) {
+            if let Some(s) = self.scripts.borrow_mut().as_mut() {
+                s.runtime.set_viewport(viewport_w, viewport_h);
+            }
+            return;
+        }
+        let dom = web::DomStore::new(web::dom::parse_html(html));
+        let mut runtime = JsRuntime::new(dom.clone(), &http.url);
+        runtime.set_viewport(viewport_w, viewport_h);
+        let report = runtime.run_document_scripts();
+        if report.scripts > 0 {
+            self.queue_log("MINIDESIGNOS_JS_READY");
+        }
+        if report.errors > 0 || !runtime.errors().is_empty() {
+            self.queue_log("MINIDESIGNOS_JS_ERROR");
+        }
+        *self.scripts.borrow_mut() = Some(PageScripts {
+            generation: http.generation,
+            dom,
+            runtime,
+        });
+    }
+
+    fn layout_for(&self, html: &str, generation: u64, w: i32, h: i32) -> Rc<web::Layout> {
+        let live = {
+            let st = self.scripts.borrow();
+            match st.as_ref() {
+                Some(s) if s.generation == generation => Some((s.dom.clone(), s.dom.revision())),
+                _ => None,
+            }
+        };
+        let (key, layout) = match live {
+            Some((dom, revision)) => {
+                let key = (generation, revision, w.max(1), h.max(1));
+                if let Some(cached) = self.layout_cache.borrow().as_ref() {
+                    if cached.key == key {
+                        return cached.layout.clone();
+                    }
+                }
+                let layout = Rc::new(web::render_dom(&dom.borrow(), key.2, key.3));
+                (key, layout)
+            }
+            None => {
+                let key = (generation, 0, w.max(1), h.max(1));
+                if let Some(cached) = self.layout_cache.borrow().as_ref() {
+                    if cached.key == key {
+                        return cached.layout.clone();
+                    }
+                }
+                let layout = Rc::new(web::render_document(html, key.2, key.3));
+                (key, layout)
+            }
+        };
         *self.layout_cache.borrow_mut() = Some(CachedLayout {
             key,
             layout: layout.clone(),
@@ -64,9 +153,45 @@ impl BrowserApp {
         layout
     }
 
+    fn follow_href(&mut self, href: &str, ctx: &mut AppContext<'_>, marker: &str) -> bool {
+        let Ok(base) = parse_url(&ctx.net.http.url) else {
+            return false;
+        };
+        let Some(target) = resolve_href(&base, href) else {
+            return false;
+        };
+        self.navigate(&target, ctx);
+        (ctx.log)(marker);
+        true
+    }
+
+    /// Follow a pending `location.href = ...` / `window.location` assignment
+    /// made by a script. Returns true when navigation started.
+    fn flush_pending_navigation(&mut self, ctx: &mut AppContext<'_>) -> bool {
+        let pending = {
+            let mut st = self.scripts.borrow_mut();
+            match st.as_mut() {
+                Some(s) if s.generation == ctx.net.http.generation => {
+                    s.runtime.take_pending_navigation()
+                }
+                _ => None,
+            }
+        };
+        match pending {
+            Some(target) => self.follow_href(&target, ctx, "MINIDESIGNOS_JS_NAV"),
+            None => false,
+        }
+    }
+
     /// Handle a click in content-local coordinates (same origin as `view`).
-    /// Returns true when a link was followed and navigation started.
+    /// Dispatches DOM click events to inline handlers / listeners and follows
+    /// links unless JavaScript called `preventDefault()`. Returns true when the
+    /// click was consumed (handler ran, link followed or navigation started).
     pub fn on_click(&mut self, mx: i32, my: i32, ctx: &mut AppContext<'_>) -> bool {
+        self.flush_pending_logs(ctx.log);
+        if self.flush_pending_navigation(ctx) {
+            return true;
+        }
         if ctx.net.http.page.as_ref().and_then(|p| p.html.as_ref()).is_none() {
             return false;
         }
@@ -74,8 +199,10 @@ impl BrowserApp {
         if reading.w <= 0 || reading.h <= 0 || !reading.contains(mx, my) {
             return false;
         }
+        self.ensure_scripts(&ctx.net, reading.w, reading.h);
+        let generation = ctx.net.http.generation;
         let cached = self.layout_cache.borrow().as_ref().and_then(|c| {
-            if c.key.0 == ctx.net.http.generation {
+            if c.key.0 == generation {
                 Some(c.layout.clone())
             } else {
                 None
@@ -86,19 +213,48 @@ impl BrowserApp {
         };
         let doc_x = mx - reading.x;
         let doc_y = my - reading.y + self.scroll.get();
-        let Some(href) = web::link_at(&layout, doc_x, doc_y) else {
-            return false;
-        };
-        let href = href.to_string();
-        let Ok(base) = parse_url(&ctx.net.http.url) else {
-            return false;
-        };
-        let Some(target) = resolve_href(&base, &href) else {
-            return false;
-        };
-        self.navigate(&target, ctx);
-        (ctx.log)("MINIDESIGNOS_WEB_LINK");
-        true
+        let link_node = web::link_node_at(&layout, doc_x, doc_y);
+        let target = link_node.or_else(|| web::element_at(&layout, doc_x, doc_y));
+        let mut invoked = 0usize;
+        let mut prevented = false;
+        let mut had_errors = false;
+        let mut pending_nav = None;
+        if let Some(target) = target {
+            let mut st = self.scripts.borrow_mut();
+            if let Some(state) = st.as_mut() {
+                if state.generation == generation {
+                    let res = state.runtime.dispatch_event(target, "click", doc_x, doc_y);
+                    invoked = res.invoked;
+                    prevented = res.default_prevented;
+                    had_errors = res.errors > 0;
+                    pending_nav = state.runtime.take_pending_navigation();
+                }
+            }
+        }
+        if invoked > 0 {
+            (ctx.log)("MINIDESIGNOS_JS_CLICK");
+        }
+        if had_errors {
+            (ctx.log)("MINIDESIGNOS_JS_ERROR");
+        }
+        if prevented {
+            (ctx.log)("MINIDESIGNOS_JS_PREVENT");
+        }
+        if let Some(target_url) = pending_nav {
+            if self.follow_href(&target_url, ctx, "MINIDESIGNOS_JS_NAV") {
+                return true;
+            }
+        }
+        if prevented {
+            return true;
+        }
+        if let Some(href) = web::link_at(&layout, doc_x, doc_y) {
+            let href = href.to_string();
+            if self.follow_href(&href, ctx, "MINIDESIGNOS_WEB_LINK") {
+                return true;
+            }
+        }
+        invoked > 0
     }
 
     fn navigate(&mut self, url: &str, ctx: &mut AppContext<'_>) {
@@ -241,8 +397,9 @@ impl BrowserApp {
 
         if let Some(page) = &http.page {
             if let Some(html) = &page.html {
-                // Real HTML/CSS rendering: lay out for the current reading
-                // viewport and paint the resulting display list.
+                // Real HTML/CSS rendering: run inline scripts once, then lay
+                // out the live DOM for the current reading viewport.
+                self.ensure_scripts(net, reading.w, reading.h);
                 let layout = self.layout_for(html, http.generation, reading.w, reading.h);
                 let max_scroll = (layout.height - reading.h).max(0);
                 let scroll = self.scroll.get().clamp(0, max_scroll);
@@ -405,7 +562,7 @@ impl BrowserApp {
                 &mut out,
                 &mut y,
                 &mut total_h,
-                "Saisissez une adresse HTTP ou HTTPS puis validez avec Entrée ou « Aller ». MiniDesignOS rend les pages HTML et CSS : titres, cartes, colonnes, tableaux et liens cliquables.".to_string(),
+                "Saisissez une adresse HTTP ou HTTPS puis validez avec Entrée ou « Aller ». MiniDesignOS rend les pages HTML, CSS et JavaScript : titres, cartes, colonnes, tableaux, liens cliquables et scripts intégrés.".to_string(),
                 FontId::Body,
                 false,
                 23,
@@ -415,7 +572,7 @@ impl BrowserApp {
                 &mut out,
                 &mut y,
                 &mut total_h,
-                "HTTPS : TLS 1.3 · TLS 1.2 · RSA · X25519 · certificats vérifiés. JavaScript, polices et images distantes ne sont pas pris en charge ; les images s'affichent en légende.".to_string(),
+                "HTTPS : TLS 1.3 · TLS 1.2 · RSA · X25519 · certificats vérifiés. JavaScript intégré : DOM, événements, fonctions, boucles, JSON et Math ; sans minuterie, fetch, modules ni scripts externes. Polices et images distantes non prises en charge ; les images s'affichent en légende.".to_string(),
                 FontId::Small,
                 true,
                 19,
@@ -440,7 +597,11 @@ impl BrowserApp {
     }
 
     pub fn on_key(&mut self, ev: KeyEvent, ctx: &mut AppContext<'_>) -> Option<Command> {
+        self.flush_pending_logs(ctx.log);
         if !ev.pressed || ev.alt || ev.ctrl {
+            return None;
+        }
+        if self.flush_pending_navigation(ctx) {
             return None;
         }
         match ev.key {
@@ -635,6 +796,202 @@ mod tests {
         let view = BrowserApp::new().view(Rect::new(0, 0, 700, 500), &theme, &net);
         assert!(!view.iter().any(|w| matches!(w, Widget::WebPage { .. })));
         assert!(view.iter().any(|w| matches!(w, Widget::Wrapped { text, .. } if text == "Bonjour")));
+    }
+
+    fn page_text(view: &[Widget]) -> String {
+        let mut out = String::new();
+        for w in view {
+            if let Widget::WebPage { layout, .. } = w {
+                for b in &layout.boxes {
+                    if let web::PaintKind::Text { text, .. } = &b.kind {
+                        out.push_str(text);
+                        out.push(' ');
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn node_id(app: &BrowserApp, id: &str) -> crate::web::dom::NodeId {
+        let st = app.scripts.borrow();
+        let dom = st.as_ref().expect("scripts initialized").dom.clone();
+        let found = dom.borrow().get_element_by_id(id);
+        found.expect("element exists")
+    }
+
+    fn node_click_point(app: &BrowserApp, node: crate::web::dom::NodeId) -> (i32, i32) {
+        let layout = app
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .expect("layout cached")
+            .layout
+            .clone();
+        let rect = layout
+            .boxes
+            .iter()
+            .find(|b| b.node == node && matches!(b.kind, web::PaintKind::Box))
+            .map(|b| b.rect)
+            .or_else(|| layout.links.iter().find(|l| l.node == node).map(|l| l.rect))
+            .or_else(|| layout.boxes.iter().find(|b| b.node == node).map(|b| b.rect))
+            .expect("node has geometry");
+        let reading = app.reading_rect.get();
+        (
+            reading.x + rect.x + (rect.w / 2).max(1),
+            reading.y + rect.y + rect.h / 2 - app.scroll.get(),
+        )
+    }
+
+    fn ctx_for<'a>(
+        theme: &'a mut Theme,
+        layout: &'a mut Layout,
+        info: &'a SystemInfo,
+        focus: &'a mut usize,
+        net: &'a mut NetStack,
+        ticks: u64,
+    ) -> AppContext<'a> {
+        AppContext {
+            theme,
+            layout,
+            info,
+            ticks,
+            focus_index: focus,
+            net,
+            log: |_| {},
+        }
+    }
+
+    #[test]
+    fn javascript_click_mutates_dom_and_rerenders() {
+        let theme = Theme::default();
+        let html = r##"<html><head><style>#count{color:#111}</style></head><body>
+            <div id="count">0</div>
+            <button id="inc">+</button>
+            <script>
+              var n = 0;
+              document.getElementById("inc").addEventListener("click", function () {
+                n++;
+                var c = document.getElementById("count");
+                c.textContent = "Clicks: " + n;
+                c.style.color = "#ff0000";
+              });
+            </script>
+            </body></html>"##;
+        let net = loaded_html_page(NetStack::new(), html, "https://example.com/");
+        let mut app = BrowserApp::new();
+        let area = Rect::new(0, 0, 700, 500);
+        let view = app.view(area, &theme, &net);
+        assert!(page_text(&view).contains("0"));
+        assert!(!page_text(&view).contains("Clicks"));
+        let btn = node_id(&app, "inc");
+        let (mx, my) = node_click_point(&app, btn);
+        let info = SystemInfo::default();
+        let mut theme2 = Theme::default();
+        let mut input_layout = Layout::Qwerty;
+        let mut focus = 0usize;
+        let mut net_mut = net;
+        {
+            let mut ctx = ctx_for(&mut theme2, &mut input_layout, &info, &mut focus, &mut net_mut, 5);
+            assert!(app.on_click(mx, my, &mut ctx));
+        }
+        assert_eq!(net_mut.http.generation, 1, "listener must not reload the page");
+        // The DOM mutation bumps the revision so the next view rebuilds the layout.
+        let view2 = app.view(area, &theme, &net_mut);
+        let text = page_text(&view2);
+        assert!(text.contains("Clicks:") && text.contains('1'), "text: {}", text);
+        // Second click sees the same JS closure state.
+        let (mx, my) = node_click_point(&app, btn);
+        {
+            let mut ctx = ctx_for(&mut theme2, &mut input_layout, &info, &mut focus, &mut net_mut, 5);
+            assert!(app.on_click(mx, my, &mut ctx));
+        }
+        let view3 = app.view(area, &theme, &net_mut);
+        assert!(page_text(&view3).contains('2'));
+    }
+
+    #[test]
+    fn javascript_prevent_default_and_location_navigation() {
+        let theme = Theme::default();
+        let html = r#"<html><body>
+            <p><a id="blocked" href="/blocked" onclick="return false;">Blocked</a></p>
+            <p><a id="jsnav" href="/fallback">JS nav</a></p>
+            <script>
+              document.getElementById("jsnav").addEventListener("click", function (e) {
+                location.href = "/via-js";
+              });
+            </script>
+            </body></html>"#;
+        let net = loaded_html_page(NetStack::new(), html, "https://example.com/page");
+        let mut app = BrowserApp::new();
+        let area = Rect::new(0, 0, 700, 500);
+        app.view(area, &theme, &net);
+        let info = SystemInfo::default();
+        let mut theme2 = Theme::default();
+        let mut input_layout = Layout::Qwerty;
+        let mut focus = 0usize;
+        let mut net_mut = net;
+
+        let blocked = node_id(&app, "blocked");
+        let (mx, my) = node_click_point(&app, blocked);
+        {
+            let mut ctx = ctx_for(&mut theme2, &mut input_layout, &info, &mut focus, &mut net_mut, 5);
+            assert!(app.on_click(mx, my, &mut ctx));
+        }
+        assert_eq!(net_mut.http.generation, 1);
+        assert_eq!(net_mut.http.url, "https://example.com/page");
+
+        let jsnav = node_id(&app, "jsnav");
+        let (mx, my) = node_click_point(&app, jsnav);
+        {
+            let mut ctx = ctx_for(&mut theme2, &mut input_layout, &info, &mut focus, &mut net_mut, 5);
+            assert!(app.on_click(mx, my, &mut ctx));
+        }
+        assert_eq!(net_mut.http.generation, 2);
+        assert_eq!(net_mut.http.url, "https://example.com/via-js");
+        assert_eq!(*app.input.borrow(), "https://example.com/via-js");
+    }
+
+    #[test]
+    fn javascript_errors_and_runaway_loops_are_contained() {
+        let theme = Theme::default();
+        let html = "<html><body><p>Avant</p><script>while (true) { }</script><p>Apres</p></body></html>";
+        let net = loaded_html_page(NetStack::new(), html, "https://example.com/");
+        let app = BrowserApp::new();
+        let view = app.view(Rect::new(0, 0, 700, 500), &theme, &net);
+        assert!(view.iter().any(|w| matches!(w, Widget::WebPage { .. })));
+        let text = page_text(&view);
+        assert!(text.contains("Avant") && text.contains("Apres"), "text: {}", text);
+        let logs = app.pending_logs.borrow();
+        assert!(logs.iter().any(|l| l == "MINIDESIGNOS_JS_ERROR"));
+        assert!(logs.iter().any(|l| l == "MINIDESIGNOS_JS_READY"));
+    }
+
+    #[test]
+    fn javascript_location_at_load_navigates_on_next_key() {
+        let theme = Theme::default();
+        let html = r#"<html><body><script>location.href = "page2.html";</script><p>Loading</p></body></html>"#;
+        let net = loaded_html_page(NetStack::new(), html, "https://example.com/dir/demo.html");
+        let mut app = BrowserApp::new();
+        app.view(Rect::new(0, 0, 700, 500), &theme, &net);
+        let info = SystemInfo::default();
+        let mut theme2 = Theme::default();
+        let mut input_layout = Layout::Qwerty;
+        let mut focus = 1usize;
+        let mut net_mut = net;
+        let mut ctx = ctx_for(&mut theme2, &mut input_layout, &info, &mut focus, &mut net_mut, 5);
+        let ev = KeyEvent {
+            key: KeyCode::PageDown,
+            alt: false,
+            ctrl: false,
+            shift: false,
+            altgr: false,
+            pressed: true,
+        };
+        app.on_key(ev, &mut ctx);
+        assert_eq!(net_mut.http.generation, 2);
+        assert_eq!(net_mut.http.url, "https://example.com/dir/page2.html");
+        assert!(!app.scripts.borrow().as_ref().map(|s| s.runtime.has_pending_navigation()).unwrap_or(false));
     }
 
     #[test]

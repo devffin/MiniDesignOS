@@ -10,6 +10,7 @@ use crate::gfx::font::{self, FontId};
 use crate::gfx::theme::{Accent, Theme, ThemeMode};
 use crate::gfx::widgets::{self, ButtonStyle, Widget};
 use crate::input::{KeyCode, KeyEvent, Layout, MouseButtons, MousePacket};
+use crate::power::PowerAction;
 use crate::util::{format_bytes, format_uptime, TextBuf};
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -29,6 +30,14 @@ const LAUNCHER_PAD: i32 = 8;
 
 /// Clickable traffic-light hit radius (drawn dot radius is smaller).
 const TRAFFIC_HIT_R: i32 = 9;
+
+/// Power submenu geometry (shared by rendering and mouse hit-testing). It
+/// cascades to the right of the launcher and flips left on narrow screens.
+const POWER_W: i32 = 238;
+const POWER_HEADER_H: i32 = 32;
+const POWER_ROW_H: i32 = 36;
+const POWER_SEP_H: i32 = 9;
+const POWER_PAD: i32 = 6;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SystemInfo {
@@ -70,6 +79,8 @@ pub enum Command {
     ToggleLayout,
     SetAccent(Accent),
     Shutdown,
+    Restart,
+    Sleep,
 }
 
 pub struct AppContext<'a> {
@@ -173,7 +184,7 @@ enum MenuItem {
     App(AppKind),
     ToggleTheme,
     ToggleLayout,
-    Shutdown,
+    Power,
 }
 
 impl MenuItem {
@@ -182,10 +193,12 @@ impl MenuItem {
             Self::App(k) => k.short_title(),
             Self::ToggleTheme => "Basculer le thème",
             Self::ToggleLayout => "Disposition du clavier",
-            Self::Shutdown => "Éteindre le système",
+            Self::Power => "Option d'alimentation",
         }
     }
 }
+
+const POWER_ITEM_INDEX: usize = 6;
 
 const MENU_ITEMS: [MenuItem; 7] = [
     MenuItem::App(AppKind::About),
@@ -194,8 +207,46 @@ const MENU_ITEMS: [MenuItem; 7] = [
     MenuItem::App(AppKind::Settings),
     MenuItem::ToggleTheme,
     MenuItem::ToggleLayout,
-    MenuItem::Shutdown,
+    MenuItem::Power,
 ];
+
+/// Entries of the cascading power submenu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerItem {
+    Shutdown,
+    Restart,
+    Sleep,
+    Cancel,
+}
+
+impl PowerItem {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Shutdown => "Éteindre",
+            Self::Restart => "Redémarrer",
+            Self::Sleep => "Mettre en veille",
+            Self::Cancel => "Annuler",
+        }
+    }
+
+    /// Semantic dot color drawn before each action label.
+    const fn dot_color(self) -> Option<Rgb> {
+        match self {
+            Self::Shutdown => Some(Rgb::hex(0xff5f57)),
+            Self::Restart => Some(Rgb::hex(0xfebc2e)),
+            Self::Sleep => Some(Rgb::hex(0x5e9cff)),
+            Self::Cancel => None,
+        }
+    }
+}
+
+const POWER_ITEMS: [PowerItem; 4] = [
+    PowerItem::Shutdown,
+    PowerItem::Restart,
+    PowerItem::Sleep,
+    PowerItem::Cancel,
+];
+const POWER_CANCEL_INDEX: usize = 3;
 
 pub struct Desktop {
     pub windows: Vec<Window>,
@@ -206,6 +257,9 @@ pub struct Desktop {
     pub layout: Layout,
     pub menu_open: bool,
     pub menu_cursor: usize,
+    /// Cascading power submenu; only meaningful while `menu_open` is true.
+    pub power_open: bool,
+    pub power_cursor: usize,
     pub screen_w: i32,
     pub screen_h: i32,
     pub mouse_x: i32,
@@ -225,6 +279,8 @@ impl Desktop {
             layout,
             menu_open: false,
             menu_cursor: 0,
+            power_open: false,
+            power_cursor: 0,
             screen_w: width,
             screen_h: height,
             mouse_x: width / 2,
@@ -237,11 +293,13 @@ impl Desktop {
 
     /// Launch the default initial workspace (About + Terminal).
     pub fn init_workspace(&mut self, info: &SystemInfo, ticks: u64) {
-        self.apply(Command::OpenApp(AppKind::About), info, ticks);
-        self.apply(Command::OpenApp(AppKind::Terminal), info, ticks);
+        let _ = self.apply(Command::OpenApp(AppKind::About), info, ticks);
+        let _ = self.apply(Command::OpenApp(AppKind::Terminal), info, ticks);
     }
 
-    pub fn apply(&mut self, cmd: Command, info: &SystemInfo, ticks: u64) -> bool {
+    /// Apply a command; power commands return the requested transition so the
+    /// kernel can drive the shutdown/restart/sleep screen.
+    pub fn apply(&mut self, cmd: Command, info: &SystemInfo, ticks: u64) -> Option<PowerAction> {
         let _ = (info, ticks);
         match cmd {
             Command::OpenApp(kind) => {
@@ -258,15 +316,13 @@ impl Desktop {
                     self.focused = Some(pos);
                     (self.log)("MINIDESIGNOS_APP_OPEN");
                 }
-                true
+                None
             }
             Command::CloseFocused => {
                 if let Some(pos) = self.focused {
                     self.close_window(pos);
-                    true
-                } else {
-                    false
                 }
+                None
             }
             Command::ToggleTheme => {
                 let mode = self.theme.mode.toggle();
@@ -277,21 +333,29 @@ impl Desktop {
                     ThemeMode::Dark => "MINIDESIGNOS_THEME_DARK",
                     ThemeMode::Light => "MINIDESIGNOS_THEME_LIGHT",
                 });
-                true
+                None
             }
             Command::ToggleLayout => {
                 self.layout = self.layout.toggle();
                 (self.log)("MINIDESIGNOS_LAYOUT_TOGGLED");
-                true
+                None
             }
             Command::SetAccent(accent) => {
                 self.theme = Theme::new(self.theme.mode, accent);
                 (self.log)("MINIDESIGNOS_ACCENT_CHANGED");
-                true
+                None
             }
             Command::Shutdown => {
                 (self.log)("MINIDESIGNOS_SHUTDOWN");
-                false
+                Some(PowerAction::Shutdown)
+            }
+            Command::Restart => {
+                (self.log)("MINIDESIGNOS_RESTART");
+                Some(PowerAction::Restart)
+            }
+            Command::Sleep => {
+                (self.log)("MINIDESIGNOS_SLEEP");
+                Some(PowerAction::Sleep)
             }
         }
     }
@@ -399,30 +463,73 @@ impl Desktop {
         widgets::focus_ids(&win.state.view(win.content_rect(), &self.theme, info, self.layout, ticks)).len()
     }
 
-    /// Handle a key press. Returns `false` if the system should shut down.
-    pub fn handle_key(&mut self, ev: KeyEvent, info: &SystemInfo, ticks: u64) -> bool {
+    /// Handle a key press. Returns a power action when the user chose one.
+    pub fn handle_key(&mut self, ev: KeyEvent, info: &SystemInfo, ticks: u64) -> Option<PowerAction> {
         if !ev.pressed {
-            return true;
+            return None;
+        }
+
+        // Power submenu takes priority for navigation keys.
+        if self.power_open {
+            match ev.key {
+                KeyCode::Up => {
+                    self.power_cursor = (self.power_cursor + POWER_ITEMS.len() - 1) % POWER_ITEMS.len();
+                    return None;
+                }
+                KeyCode::Down => {
+                    self.power_cursor = (self.power_cursor + 1) % POWER_ITEMS.len();
+                    return None;
+                }
+                KeyCode::Right => return None,
+                KeyCode::Escape | KeyCode::Left => {
+                    // Back out of the submenu; the launcher stays open on the
+                    // power entry so a second Escape closes everything.
+                    self.power_open = false;
+                    self.menu_cursor = POWER_ITEM_INDEX;
+                    return None;
+                }
+                KeyCode::Enter => {
+                    let item = POWER_ITEMS[self.power_cursor];
+                    if item == PowerItem::Cancel {
+                        self.power_open = false;
+                        self.menu_cursor = POWER_ITEM_INDEX;
+                        return None;
+                    }
+                    self.close_menus();
+                    return self.dispatch_power_item(item, info, ticks);
+                }
+                _ => {}
+            }
         }
 
         // Launcher menu takes priority for navigation keys.
         if self.menu_open {
             match ev.key {
                 KeyCode::Escape | KeyCode::Space if !ev.alt || ev.key == KeyCode::Escape => {
-                    self.menu_open = false;
-                    return true;
+                    self.close_menus();
+                    return None;
                 }
                 KeyCode::Up => {
                     self.menu_cursor = (self.menu_cursor + MENU_ITEMS.len() - 1) % MENU_ITEMS.len();
-                    return true;
+                    return None;
                 }
                 KeyCode::Down => {
                     self.menu_cursor = (self.menu_cursor + 1) % MENU_ITEMS.len();
-                    return true;
+                    return None;
+                }
+                KeyCode::Right if matches!(MENU_ITEMS[self.menu_cursor], MenuItem::Power) => {
+                    self.power_open = true;
+                    self.power_cursor = 0;
+                    return None;
                 }
                 KeyCode::Enter => {
                     let item = MENU_ITEMS[self.menu_cursor];
-                    self.menu_open = false;
+                    if item == MenuItem::Power {
+                        self.power_open = true;
+                        self.power_cursor = 0;
+                        return None;
+                    }
+                    self.close_menus();
                     return self.dispatch_menu_item(item, info, ticks);
                 }
                 _ => {}
@@ -435,16 +542,24 @@ impl Desktop {
                 KeyCode::F2 => return self.apply(Command::OpenApp(AppKind::Terminal), info, ticks),
                 KeyCode::F3 => return self.apply(Command::OpenApp(AppKind::Calculator), info, ticks),
                 KeyCode::F4 => return self.apply(Command::OpenApp(AppKind::Settings), info, ticks),
-                KeyCode::Tab => { self.cycle_focus(ev.shift); return true; }
+                KeyCode::Tab => { self.cycle_focus(ev.shift); return None; }
                 KeyCode::Q => return self.apply(Command::CloseFocused, info, ticks),
                 KeyCode::M => return self.apply(Command::ToggleTheme, info, ticks),
                 KeyCode::L => return self.apply(Command::ToggleLayout, info, ticks),
                 KeyCode::Space => {
-                    self.menu_open = !self.menu_open;
-                    self.menu_cursor = 0;
-                    return true;
+                    if self.menu_open {
+                        self.close_menus();
+                    } else {
+                        self.menu_open = true;
+                        self.power_open = false;
+                        self.menu_cursor = 0;
+                    }
+                    return None;
                 }
-                KeyCode::Delete => return self.apply(Command::Shutdown, info, ticks),
+                KeyCode::Delete => {
+                    self.open_power_menu();
+                    return None;
+                }
                 KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
                     if let Some(pos) = self.focused {
                         let step = 24;
@@ -483,7 +598,7 @@ impl Desktop {
                         let top = MENU_H + 4;
                         let max_y = (screen_h - win.rect.h - 4).max(top);
                         win.rect.y = win.rect.y.clamp(top, max_y);
-                        return true;
+                        return None;
                     }
                 }
                 _ => {}
@@ -502,15 +617,15 @@ impl Desktop {
                     };
                 }
             }
-            return true;
+            return None;
         }
 
         if ev.key == KeyCode::Escape {
-            self.menu_open = false;
+            self.close_menus();
             if let Some(pos) = self.focused {
                 self.windows[pos].focus_index = 0;
             }
-            return true;
+            return None;
         }
 
         if let Some(pos) = self.focused {
@@ -528,19 +643,28 @@ impl Desktop {
                 return self.apply(cmd, info, ticks);
             }
         }
-        true
+        None
     }
 
-    /// Handle one decoded mouse packet. Returns `false` if the system should shut down.
-    pub fn handle_mouse(&mut self, packet: MousePacket, info: &SystemInfo, ticks: u64) -> bool {
+    /// Handle one decoded mouse packet. Returns a power action when clicked.
+    pub fn handle_mouse(&mut self, packet: MousePacket, info: &SystemInfo, ticks: u64) -> Option<PowerAction> {
         let prev_left = self.mouse_buttons.left;
         let left_pressed = packet.buttons.left && !prev_left;
         self.mouse_buttons = packet.buttons;
         self.mouse_x = (self.mouse_x + packet.dx).clamp(0, (self.screen_w - 1).max(0));
         self.mouse_y = (self.mouse_y + packet.dy).clamp(0, (self.screen_h - 1).max(0));
+        if self.power_open {
+            if let Some(idx) = self.power_item_at(self.mouse_x, self.mouse_y) {
+                self.power_cursor = idx;
+            }
+        }
         if self.menu_open {
             if let Some(idx) = self.launcher_item_at(self.mouse_x, self.mouse_y) {
-                self.menu_cursor = idx;
+                // While the submenu is open keep the power row highlighted
+                // unless the pointer deliberately moves to another row.
+                if !self.power_open || idx == POWER_ITEM_INDEX {
+                    self.menu_cursor = idx;
+                }
             }
         }
 
@@ -556,7 +680,7 @@ impl Desktop {
                     r.x = (self.mouse_x - drag.grab_dx).clamp(0, max_x);
                     r.y = (self.mouse_y - drag.grab_dy).clamp(top, max_y.max(top));
                 }
-                return true;
+                return None;
             }
         } else {
             self.drag = None;
@@ -565,7 +689,61 @@ impl Desktop {
         if left_pressed {
             return self.on_mouse_press(info, ticks);
         }
-        true
+        None
+    }
+
+    fn close_menus(&mut self) {
+        self.menu_open = false;
+        self.power_open = false;
+    }
+
+    fn open_launcher(&mut self) {
+        self.menu_open = true;
+        self.power_open = false;
+        self.menu_cursor = 0;
+    }
+
+    /// Open the launcher focused on "Option d'alimentation" and expand its
+    /// cascading submenu (Alt+Suppr, or activating that launcher row).
+    fn open_power_menu(&mut self) {
+        self.menu_open = true;
+        self.menu_cursor = POWER_ITEM_INDEX;
+        self.power_open = true;
+        self.power_cursor = 0;
+        (self.log)("MINIDESIGNOS_POWER_MENU");
+    }
+
+    fn power_menu_rect(&self) -> Rect {
+        let h = POWER_HEADER_H + POWER_ITEMS.len() as i32 * POWER_ROW_H + POWER_SEP_H + POWER_PAD;
+        let x = if LAUNCHER_X + LAUNCHER_W + 6 + POWER_W + 8 <= self.screen_w {
+            LAUNCHER_X + LAUNCHER_W + 6
+        } else {
+            (LAUNCHER_X - POWER_W - 6).max(8)
+        };
+        let anchor = LAUNCHER_Y + LAUNCHER_HEADER_H + POWER_ITEM_INDEX as i32 * LAUNCHER_ROW_H - 6;
+        let top = MENU_H + 4;
+        let max_y = (self.screen_h - h - 8).max(top);
+        let y = anchor.clamp(top, max_y);
+        Rect::new(x, y, POWER_W, h)
+    }
+
+    fn power_row_y(&self, i: usize) -> i32 {
+        let extra = if i >= POWER_CANCEL_INDEX { POWER_SEP_H } else { 0 };
+        self.power_menu_rect().y + POWER_HEADER_H + i as i32 * POWER_ROW_H + extra
+    }
+
+    fn power_item_at(&self, mx: i32, my: i32) -> Option<usize> {
+        let r = self.power_menu_rect();
+        if mx < r.x + 6 || mx >= r.right() - 6 {
+            return None;
+        }
+        for i in 0..POWER_ITEMS.len() {
+            let ry = self.power_row_y(i);
+            if my >= ry && my < ry + POWER_ROW_H - 4 {
+                return Some(i);
+            }
+        }
+        None
     }
 
     fn applications_rect(&self) -> Rect {
@@ -595,35 +773,70 @@ impl Desktop {
         })
     }
 
-    fn on_mouse_press(&mut self, info: &SystemInfo, ticks: u64) -> bool {
+    fn on_mouse_press(&mut self, info: &SystemInfo, ticks: u64) -> Option<PowerAction> {
         let mx = self.mouse_x;
         let my = self.mouse_y;
 
         // Menu bar: clicking "Applications" toggles the launcher.
         if my < MENU_H {
             if self.applications_rect().contains(mx, my) {
-                self.menu_open = !self.menu_open;
-                self.menu_cursor = 0;
-            } else if self.menu_open {
-                self.menu_open = false;
+                if self.menu_open {
+                    self.close_menus();
+                } else {
+                    self.open_launcher();
+                }
+            } else if self.menu_open || self.power_open {
+                self.close_menus();
             }
-            return true;
+            return None;
+        }
+
+        // The cascading power submenu is drawn above the launcher and captures
+        // clicks first.
+        if self.power_open {
+            if let Some(idx) = self.power_item_at(mx, my) {
+                let item = POWER_ITEMS[idx];
+                self.power_cursor = idx;
+                if item == PowerItem::Cancel {
+                    self.power_open = false;
+                    self.menu_cursor = POWER_ITEM_INDEX;
+                    return None;
+                }
+                self.close_menus();
+                return self.dispatch_power_item(item, info, ticks);
+            }
+            if self.launcher_item_at(mx, my).is_none() {
+                // Clicking outside both menus dismisses them without clicking through.
+                self.close_menus();
+                return None;
+            }
         }
 
         // An open launcher captures the click.
         if self.menu_open {
             if let Some(idx) = self.launcher_item_at(mx, my) {
-                self.menu_open = false;
                 let item = MENU_ITEMS[idx];
+                self.menu_cursor = idx;
+                if item == MenuItem::Power {
+                    if self.power_open {
+                        self.power_open = false;
+                    } else {
+                        self.power_open = true;
+                        self.power_cursor = 0;
+                        (self.log)("MINIDESIGNOS_POWER_MENU");
+                    }
+                    return None;
+                }
+                self.close_menus();
                 return self.dispatch_menu_item(item, info, ticks);
             }
             // Clicking outside dismisses the menu without clicking through.
-            self.menu_open = false;
-            return true;
+            self.close_menus();
+            return None;
         }
 
         let Some(pos) = self.window_at(mx, my) else {
-            return true;
+            return None;
         };
         let r = self.windows[pos].rect;
         // Clicking anywhere in a window focuses and raises it.
@@ -643,7 +856,7 @@ impl Desktop {
                         2 => self.toggle_maximize(pos),
                         _ => {}
                     }
-                    return true;
+                    return None;
                 }
             }
             self.drag = Some(DragState {
@@ -651,7 +864,7 @@ impl Desktop {
                 grab_dx: mx - r.x,
                 grab_dy: my - r.y,
             });
-            return true;
+            return None;
         }
 
         self.click_window_content(pos, mx, my, info, ticks)
@@ -664,10 +877,10 @@ impl Desktop {
         my: i32,
         info: &SystemInfo,
         ticks: u64,
-    ) -> bool {
+    ) -> Option<PowerAction> {
         let content = self.windows[pos].content_rect();
         if !content.contains(mx, my) {
-            return true;
+            return None;
         }
         // Build the current view to find the focusable widget under the pointer.
         let view = {
@@ -686,11 +899,11 @@ impl Desktop {
             }
         }
         let Some((idx, is_button)) = hit else {
-            return true;
+            return None;
         };
         self.windows[pos].focus_index = idx;
         if !is_button {
-            return true;
+            return None;
         }
         // Buttons behave exactly like pressing Enter on the focused widget.
         let ev = KeyEvent {
@@ -715,16 +928,28 @@ impl Desktop {
         };
         match cmd {
             Some(cmd) => self.apply(cmd, info, ticks),
-            None => true,
+            None => None,
         }
     }
 
-    fn dispatch_menu_item(&mut self, item: MenuItem, info: &SystemInfo, ticks: u64) -> bool {
+    fn dispatch_menu_item(&mut self, item: MenuItem, info: &SystemInfo, ticks: u64) -> Option<PowerAction> {
         match item {
             MenuItem::App(kind) => self.apply(Command::OpenApp(kind), info, ticks),
             MenuItem::ToggleTheme => self.apply(Command::ToggleTheme, info, ticks),
             MenuItem::ToggleLayout => self.apply(Command::ToggleLayout, info, ticks),
-            MenuItem::Shutdown => self.apply(Command::Shutdown, info, ticks),
+            MenuItem::Power => {
+                self.open_power_menu();
+                None
+            }
+        }
+    }
+
+    fn dispatch_power_item(&mut self, item: PowerItem, info: &SystemInfo, ticks: u64) -> Option<PowerAction> {
+        match item {
+            PowerItem::Shutdown => self.apply(Command::Shutdown, info, ticks),
+            PowerItem::Restart => self.apply(Command::Restart, info, ticks),
+            PowerItem::Sleep => self.apply(Command::Sleep, info, ticks),
+            PowerItem::Cancel => None,
         }
     }
 
@@ -745,6 +970,9 @@ impl Desktop {
 
         if self.menu_open {
             self.render_launcher(canvas);
+            if self.power_open {
+                self.render_power_menu(canvas);
+            }
         }
         self.render_cursor(canvas);
     }
@@ -863,7 +1091,8 @@ impl Desktop {
 
         for (i, item) in MENU_ITEMS.iter().enumerate() {
             let ry = y + LAUNCHER_HEADER_H + i as i32 * row_h;
-            if i == self.menu_cursor {
+            let active = i == self.menu_cursor || (self.power_open && i == POWER_ITEM_INDEX);
+            if active {
                 canvas.fill_rounded_rect(x + 8, ry, w - 16, row_h - 2, 8, t.accent_color);
                 canvas.draw_text(item.label(), x + 18, widgets::baseline(Rect::new(0, ry, 0, row_h - 2), FontId::Body), FontId::Body, t.accent_text);
             } else {
@@ -876,12 +1105,51 @@ impl Desktop {
                 MenuItem::App(AppKind::Settings) => "Alt+F4",
                 MenuItem::ToggleTheme => "Alt+M",
                 MenuItem::ToggleLayout => "Alt+L",
-                MenuItem::Shutdown => "Alt+Suppr",
+                MenuItem::Power => "Alt+Suppr",
             };
             canvas.draw_text_right(hint, x + w - 18, widgets::baseline(Rect::new(0, ry, 0, row_h - 2), FontId::Small), FontId::Small,
-                if i == self.menu_cursor { t.accent_text } else { t.text_muted });
+                if active { t.accent_text } else { t.text_muted });
         }
         let _ = format_bytes;
+    }
+
+    /// Cascading power submenu: Éteindre, Redémarrer, Mettre en veille, Annuler.
+    fn render_power_menu(&self, canvas: &mut Canvas<'_>) {
+        let t = &self.theme;
+        let r = self.power_menu_rect();
+        draw_soft_shadow(canvas, r, 12, &[(12, 0, 12), (7, 0, 26)], t.shadow);
+        canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 12, t.surface);
+        canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 12, 1.0, t.border);
+
+        canvas.draw_text("Alimentation", r.x + 14, r.y + 21, FontId::Small, t.text_muted);
+        canvas.fill_rect_alpha(r.x + 12, r.y + 28, r.w - 24, 1, t.separator, 255);
+
+        for (i, item) in POWER_ITEMS.iter().enumerate() {
+            let ry = self.power_row_y(i);
+            let row = Rect::new(r.x + 6, ry, r.w - 12, POWER_ROW_H - 4);
+            let active = i == self.power_cursor;
+            if active {
+                canvas.fill_rounded_rect(row.x, row.y, row.w, row.h, 8, t.accent_color);
+            }
+            if i == POWER_CANCEL_INDEX {
+                // Hairline separator above "Annuler".
+                let sep_y = ry - (POWER_SEP_H + 1) / 2;
+                canvas.fill_rect_alpha(r.x + 12, sep_y, r.w - 24, 1, t.separator, 255);
+            }
+            let text_col = if active {
+                t.accent_text
+            } else if item == &PowerItem::Cancel {
+                t.text_muted
+            } else {
+                t.text
+            };
+            if let Some(dot) = item.dot_color() {
+                let dot_col = if active { t.accent_text } else { dot };
+                canvas.fill_circle((row.x + 16) as f32, row.center_y() as f32, 4.0, dot_col);
+            }
+            let baseline = widgets::baseline(row, FontId::Body);
+            canvas.draw_text(item.label(), row.x + 30, baseline, FontId::Body, text_col);
+        }
     }
 
     /// Draw the mouse pointer on top of everything, with a soft outline + shadow.
@@ -976,18 +1244,40 @@ mod tests {
         KeyEvent { key: k, alt, ctrl: false, shift: false, altgr: false, pressed: true }
     }
 
+    fn buttons(left: bool) -> MouseButtons {
+        MouseButtons { left, right: false, middle: false }
+    }
+
+    /// Press then release the left mouse button at `(x, y)`. Returns the
+    /// power action produced by the press, if any.
+    fn click(d: &mut Desktop, info: &SystemInfo, x: i32, y: i32) -> Option<PowerAction> {
+        d.mouse_x = x;
+        d.mouse_y = y;
+        let action = d.handle_mouse(MousePacket { dx: 0, dy: 0, buttons: buttons(true) }, info, 0);
+        assert_eq!(
+            d.handle_mouse(MousePacket { dx: 0, dy: 0, buttons: buttons(false) }, info, 0),
+            None
+        );
+        action
+    }
+
     #[test]
     fn shortcuts_launch_and_close() {
         let info = SystemInfo::default();
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
-        assert!(d.handle_key(key(KeyCode::F2, true), &info, 0));
+        assert_eq!(d.handle_key(key(KeyCode::F2, true), &info, 0), None);
         assert_eq!(d.windows.len(), 1);
         assert_eq!(d.windows[0].state.kind(), AppKind::Terminal);
-        assert!(d.handle_key(key(KeyCode::F3, true), &info, 0));
+        assert_eq!(d.handle_key(key(KeyCode::F3, true), &info, 0), None);
         assert_eq!(d.windows.len(), 2);
-        assert!(d.handle_key(key(KeyCode::Q, true), &info, 0));
+        assert_eq!(d.handle_key(key(KeyCode::Q, true), &info, 0), None);
         assert_eq!(d.windows.len(), 1);
         assert_eq!(d.windows[0].state.kind(), AppKind::Terminal);
+        // Closing the last window then pressing Alt+Q again with no focused
+        // window must not be mistaken for a shutdown.
+        assert_eq!(d.handle_key(key(KeyCode::Q, true), &info, 0), None);
+        assert!(d.windows.is_empty());
+        assert_eq!(d.handle_key(key(KeyCode::Q, true), &info, 0), None);
     }
 
     #[test]
@@ -995,51 +1285,170 @@ mod tests {
         let info = SystemInfo::default();
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
         assert_eq!(d.theme.mode, ThemeMode::Dark);
-        d.handle_key(key(KeyCode::M, true), &info, 0);
+        assert_eq!(d.handle_key(key(KeyCode::M, true), &info, 0), None);
         assert_eq!(d.theme.mode, ThemeMode::Light);
         // Toggling the mode must refresh the actual palette colors.
         let expected = Theme::new(ThemeMode::Light, Accent::Blue);
         assert_eq!(d.theme.canvas, expected.canvas);
         assert_eq!(d.theme.surface, expected.surface);
         assert_eq!(d.theme.text, expected.text);
-        d.handle_key(key(KeyCode::L, true), &info, 0);
+        assert_eq!(d.handle_key(key(KeyCode::L, true), &info, 0), None);
         assert_eq!(d.layout, Layout::Qwerty);
     }
 
     #[test]
-    fn menu_navigation_and_shutdown() {
+    fn power_option_replaces_shutdown_in_launcher() {
+        assert!(MENU_ITEMS.iter().any(|i| i.label() == "Option d'alimentation"));
+        assert!(!MENU_ITEMS.iter().any(|i| i.label() == "Éteindre le système"));
+        assert_eq!(MENU_ITEMS[POWER_ITEM_INDEX], MenuItem::Power);
+        let labels: Vec<&str> = POWER_ITEMS.iter().map(|p| p.label()).collect();
+        assert_eq!(labels, ["Éteindre", "Redémarrer", "Mettre en veille", "Annuler"]);
+    }
+
+    #[test]
+    fn power_menu_keyboard_navigation_and_actions() {
         let info = SystemInfo::default();
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
-        d.handle_key(key(KeyCode::Space, true), &info, 0);
-        assert!(d.menu_open);
+
+        // Launcher: navigating to the power row and pressing Enter expands
+        // the submenu instead of shutting down immediately.
+        assert_eq!(d.handle_key(key(KeyCode::Space, true), &info, 0), None);
+        assert!(d.menu_open && !d.power_open);
         assert_eq!(d.menu_cursor, 0);
-        d.handle_key(key(KeyCode::Down, false), &info, 0);
+        assert_eq!(d.handle_key(key(KeyCode::Down, false), &info, 0), None);
         assert_eq!(d.menu_cursor, 1);
-        for _ in 0..5 { d.handle_key(key(KeyCode::Down, false), &info, 0); }
-        assert_eq!(d.menu_cursor, 6); // Éteindre
-        assert!(!d.handle_key(key(KeyCode::Enter, false), &info, 0));
+        for _ in 0..5 {
+            assert_eq!(d.handle_key(key(KeyCode::Down, false), &info, 0), None);
+        }
+        assert_eq!(d.menu_cursor, POWER_ITEM_INDEX);
+        assert_eq!(d.handle_key(key(KeyCode::Enter, false), &info, 0), None);
+        assert!(d.menu_open && d.power_open);
+        assert_eq!(d.power_cursor, 0);
+
+        // Éteindre (index 0) returns Shutdown and closes both menus.
+        assert_eq!(d.handle_key(key(KeyCode::Enter, false), &info, 0), Some(PowerAction::Shutdown));
+        assert!(!d.menu_open && !d.power_open);
+
+        // Alt+Suppr opens the power submenu directly.
+        assert_eq!(d.handle_key(key(KeyCode::Delete, true), &info, 0), None);
+        assert!(d.menu_open && d.power_open);
+        assert_eq!((d.menu_cursor, d.power_cursor), (POWER_ITEM_INDEX, 0));
+
+        // Down -> Redémarrer.
+        assert_eq!(d.handle_key(key(KeyCode::Down, false), &info, 0), None);
+        assert_eq!(d.power_cursor, 1);
+        assert_eq!(d.handle_key(key(KeyCode::Enter, false), &info, 0), Some(PowerAction::Restart));
+        assert!(!d.menu_open && !d.power_open);
+
+        // Down x2 -> Mettre en veille.
+        assert_eq!(d.handle_key(key(KeyCode::Delete, true), &info, 0), None);
+        assert_eq!(d.handle_key(key(KeyCode::Down, false), &info, 0), None);
+        assert_eq!(d.handle_key(key(KeyCode::Down, false), &info, 0), None);
+        assert_eq!(d.power_cursor, 2);
+        assert_eq!(d.handle_key(key(KeyCode::Enter, false), &info, 0), Some(PowerAction::Sleep));
+
+        // Escape only closes the submenu; the launcher stays open on the power row.
+        assert_eq!(d.handle_key(key(KeyCode::Delete, true), &info, 0), None);
+        assert_eq!(d.power_cursor, 0);
+        assert_eq!(d.handle_key(key(KeyCode::Escape, false), &info, 0), None);
+        assert!(d.menu_open && !d.power_open);
+        assert_eq!(d.menu_cursor, POWER_ITEM_INDEX);
+        // Right arrow reopens the submenu from the power row.
+        assert_eq!(d.handle_key(key(KeyCode::Right, false), &info, 0), None);
+        assert!(d.power_open);
+        // Left backs out again, second Escape closes the launcher.
+        assert_eq!(d.handle_key(key(KeyCode::Left, false), &info, 0), None);
+        assert!(d.menu_open && !d.power_open);
+        assert_eq!(d.handle_key(key(KeyCode::Escape, false), &info, 0), None);
+        assert!(!d.menu_open && !d.power_open);
+
+        // Annuler (index 3) closes only the submenu.
+        assert_eq!(d.handle_key(key(KeyCode::Delete, true), &info, 0), None);
+        for _ in 0..3 {
+            assert_eq!(d.handle_key(key(KeyCode::Down, false), &info, 0), None);
+        }
+        assert_eq!(d.power_cursor, 3);
+        assert_eq!(d.handle_key(key(KeyCode::Enter, false), &info, 0), None);
+        assert!(d.menu_open && !d.power_open);
+        // Alt+Space closes the remaining launcher instead of leaving stale state.
+        assert_eq!(d.handle_key(key(KeyCode::Space, true), &info, 0), None);
+        assert!(!d.menu_open && !d.power_open);
     }
 
-    fn buttons(left: bool) -> MouseButtons {
-        MouseButtons { left, right: false, middle: false }
-    }
+    #[test]
+    fn power_menu_mouse_clicks_trigger_actions() {
+        let info = SystemInfo::default();
+        let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
+        let row_y = LAUNCHER_Y + LAUNCHER_HEADER_H + POWER_ITEM_INDEX as i32 * LAUNCHER_ROW_H + 12;
+        let power_x = LAUNCHER_X + 40;
+        let rect = d.power_menu_rect();
+        // The submenu cascades to the right of the launcher on 1280x720.
+        assert!(rect.x >= LAUNCHER_X + LAUNCHER_W);
+        assert!(rect.right() <= 1280 && rect.y >= MENU_H);
+        let sub_x = rect.x + 60;
+        let y0 = d.power_row_y(0) + POWER_ROW_H / 2;
+        let y1 = d.power_row_y(1) + POWER_ROW_H / 2;
+        let y2 = d.power_row_y(2) + POWER_ROW_H / 2;
+        let y3 = d.power_row_y(3) + POWER_ROW_H / 2;
 
-    fn click(d: &mut Desktop, info: &SystemInfo, x: i32, y: i32) {
-        d.mouse_x = x;
-        d.mouse_y = y;
-        assert!(d.handle_mouse(MousePacket { dx: 0, dy: 0, buttons: buttons(true) }, info, 0));
-        assert!(d.handle_mouse(MousePacket { dx: 0, dy: 0, buttons: buttons(false) }, info, 0));
+        // Clicking "Option d'alimentation" opens the submenu and keeps the launcher.
+        assert_eq!(click(&mut d, &info, 200, 16), None);
+        assert!(d.menu_open && !d.power_open);
+        assert_eq!(click(&mut d, &info, power_x, row_y), None);
+        assert!(d.menu_open && d.power_open);
+        assert_eq!(d.power_cursor, 0);
+
+        // Éteindre.
+        assert_eq!(click(&mut d, &info, sub_x, y0), Some(PowerAction::Shutdown));
+        assert!(!d.menu_open && !d.power_open);
+
+        // Redémarrer.
+        click(&mut d, &info, 200, 16);
+        click(&mut d, &info, power_x, row_y);
+        assert_eq!(click(&mut d, &info, sub_x, y1), Some(PowerAction::Restart));
+        assert!(!d.menu_open && !d.power_open);
+
+        // Mettre en veille.
+        click(&mut d, &info, 200, 16);
+        click(&mut d, &info, power_x, row_y);
+        assert_eq!(click(&mut d, &info, sub_x, y2), Some(PowerAction::Sleep));
+        assert!(!d.menu_open && !d.power_open);
+
+        // Annuler closes the submenu only.
+        click(&mut d, &info, 200, 16);
+        click(&mut d, &info, power_x, row_y);
+        assert_eq!(click(&mut d, &info, sub_x, y3), None);
+        assert!(d.menu_open && !d.power_open);
+
+        // Clicking the power row toggles the submenu open and closed.
+        click(&mut d, &info, power_x, row_y);
+        assert!(d.power_open);
+        click(&mut d, &info, power_x, row_y);
+        assert!(!d.power_open);
+        click(&mut d, &info, power_x, row_y);
+        assert!(d.power_open);
+
+        // Clicking outside both menus dismisses them without clicking through.
+        click(&mut d, &info, 900, 650);
+        assert!(!d.menu_open && !d.power_open);
+
+        // The Applications button closes an open submenu too.
+        click(&mut d, &info, 200, 16);
+        click(&mut d, &info, power_x, row_y);
+        assert!(d.power_open);
+        click(&mut d, &info, 200, 16);
+        assert!(!d.menu_open && !d.power_open);
     }
 
     #[test]
     fn alt_tab_raises_the_cycled_window() {
         let info = SystemInfo::default();
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
-        d.apply(Command::OpenApp(AppKind::Terminal), &info, 0);
-        d.apply(Command::OpenApp(AppKind::Calculator), &info, 0);
+        let _ = d.apply(Command::OpenApp(AppKind::Terminal), &info, 0);
+        let _ = d.apply(Command::OpenApp(AppKind::Calculator), &info, 0);
         assert_eq!(d.focused, Some(1));
         assert_eq!(*d.z_order.last().unwrap(), 1);
-        d.handle_key(key(KeyCode::Tab, true), &info, 0);
+        assert_eq!(d.handle_key(key(KeyCode::Tab, true), &info, 0), None);
         // Cycling focus must also raise the newly focused window.
         assert_eq!(d.focused, Some(0));
         assert_eq!(*d.z_order.last().unwrap(), 0);
@@ -1049,23 +1458,32 @@ mod tests {
     fn mouse_click_titlebar_focuses_and_drags() {
         let info = SystemInfo::default();
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
-        d.apply(Command::OpenApp(AppKind::Terminal), &info, 0);
-        d.apply(Command::OpenApp(AppKind::Calculator), &info, 0);
+        let _ = d.apply(Command::OpenApp(AppKind::Terminal), &info, 0);
+        let _ = d.apply(Command::OpenApp(AppKind::Calculator), &info, 0);
         let start = d.windows[0].rect;
         // Titlebar area of the back window not covered by the calculator.
         let px = start.x + start.w - 30;
         let py = start.y + 20;
         d.mouse_x = px;
         d.mouse_y = py;
-        assert!(d.handle_mouse(MousePacket { dx: 0, dy: 0, buttons: buttons(true) }, &info, 0));
+        assert_eq!(
+            d.handle_mouse(MousePacket { dx: 0, dy: 0, buttons: buttons(true) }, &info, 0),
+            None
+        );
         assert_eq!(d.focused, Some(0));
         assert_eq!(*d.z_order.last().unwrap(), 0);
         // Drag by (+40, +30) while holding the left button.
-        assert!(d.handle_mouse(MousePacket { dx: 40, dy: 30, buttons: buttons(true) }, &info, 0));
+        assert_eq!(
+            d.handle_mouse(MousePacket { dx: 40, dy: 30, buttons: buttons(true) }, &info, 0),
+            None
+        );
         let moved = d.windows[0].rect;
         assert_eq!((moved.x, moved.y), (start.x + 40, start.y + 30));
         // Release ends the drag.
-        assert!(d.handle_mouse(MousePacket { dx: 0, dy: 0, buttons: buttons(false) }, &info, 0));
+        assert_eq!(
+            d.handle_mouse(MousePacket { dx: 0, dy: 0, buttons: buttons(false) }, &info, 0),
+            None
+        );
         assert!(d.drag.is_none());
     }
 
@@ -1073,7 +1491,7 @@ mod tests {
     fn mouse_click_calculator_button_enters_digit() {
         let info = SystemInfo::default();
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
-        d.apply(Command::OpenApp(AppKind::Calculator), &info, 0);
+        let _ = d.apply(Command::OpenApp(AppKind::Calculator), &info, 0);
         let win = &d.windows[0];
         let view = win.state.view(win.content_rect(), &d.theme, &info, d.layout, 0);
         let seven = view
@@ -1083,7 +1501,7 @@ mod tests {
                 _ => None,
             })
             .expect("calculator 7 button");
-        click(&mut d, &info, seven.center_x(), seven.center_y());
+        assert_eq!(click(&mut d, &info, seven.center_x(), seven.center_y()), None);
         let view = d.windows[0].state.view(
             d.windows[0].content_rect(), &d.theme, &info, d.layout, 0,
         );
@@ -1111,8 +1529,8 @@ mod tests {
     fn traffic_lights_minimize_maximize_and_close() {
         let info = SystemInfo::default();
         let mut d = Desktop::new(1280, 720, Theme::default(), Layout::Azerty, |_| {});
-        d.apply(Command::OpenApp(AppKind::Terminal), &info, 0);
-        d.apply(Command::OpenApp(AppKind::Calculator), &info, 0);
+        let _ = d.apply(Command::OpenApp(AppKind::Terminal), &info, 0);
+        let _ = d.apply(Command::OpenApp(AppKind::Calculator), &info, 0);
         let r = d.windows[1].rect;
         let cy = r.y + TITLE_H / 2;
 
@@ -1150,5 +1568,13 @@ mod tests {
         let r = Window::new(AppKind::Settings, 800, 600).rect;
         assert!(r.x >= 0 && r.right() <= 800);
         assert!(r.y >= MENU_H + 4 && r.bottom() <= 600 - 4);
+    }
+
+    #[test]
+    fn power_menu_stays_on_screen_on_narrow_displays() {
+        let d = Desktop::new(640, 480, Theme::default(), Layout::Azerty, |_| {});
+        let r = d.power_menu_rect();
+        assert!(r.x >= 8 && r.right() <= 640, "narrow power menu: {r:?}");
+        assert!(r.y >= MENU_H + 4 && r.bottom() <= 480 - 8, "tall power menu: {r:?}");
     }
 }

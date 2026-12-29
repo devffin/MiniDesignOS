@@ -62,7 +62,7 @@ test:
 	cargo test --target "$(HOST_TARGET)"
 
 qemu: iso
-	$(QEMU) -cdrom "$(ISO_NAME)" -m $(QEMU_MEM) -machine q35 -display $(QEMU_DISPLAY) -serial stdio -no-reboot
+	$(QEMU) -cdrom "$(ISO_NAME)" -m $(QEMU_MEM) -machine q35 -display $(QEMU_DISPLAY) -serial stdio
 
 clean:
 	cargo clean

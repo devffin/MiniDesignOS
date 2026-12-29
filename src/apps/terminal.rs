@@ -66,7 +66,7 @@ impl TerminalApp {
                 self.push(
                     "Commandes : aide, effacer, infos, apps, ouvrir <app>, calc <expr>,\n\
                      theme sombre|clair, accent <couleur>, clavier azerty|qwerty,\n\
-                     echo <texte>, tempo, quitter, eteindre",
+                     echo <texte>, tempo, quitter, eteindre, redemarrer, veille",
                 );
             }
             "effacer" | "clear" | "cls" => self.lines.clear(),
@@ -143,7 +143,9 @@ impl TerminalApp {
                 self.push(format_uptime(ctx.ticks.saturating_sub(ctx.info.boot_ticks), &mut up));
             }
             "quitter" | "exit" | "fermer" => return Some(Command::CloseFocused),
-            "eteindre" | "éteindre" | "shutdown" | "reboot" => return Some(Command::Shutdown),
+            "eteindre" | "éteindre" | "shutdown" | "poweroff" => return Some(Command::Shutdown),
+            "redemarrer" | "redémarrer" | "reboot" | "restart" => return Some(Command::Restart),
+            "veille" | "sleep" => return Some(Command::Sleep),
             _ => self.push(&alloc::format!("Commande inconnue : {}. Tapez « aide ».", cmd)),
         }
         None
@@ -266,5 +268,11 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("ToggleTheme")));
         let (_, lines) = run("eteindre");
         assert!(lines.iter().any(|l| l.contains("Shutdown")));
+        let (_, lines) = run("redémarrer");
+        assert!(lines.iter().any(|l| l.contains("Restart")));
+        let (_, lines) = run("veille");
+        assert!(lines.iter().any(|l| l.contains("Sleep")));
+        let (_, lines) = run("aide");
+        assert!(lines.iter().any(|l| l.contains("redemarrer") && l.contains("veille")));
     }
 }

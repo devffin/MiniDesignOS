@@ -16,7 +16,7 @@ SEMI_BOLD = ROOT / "assets/fonts/Inter-SemiBold.ttf"
 OUT = ROOT / "src/gfx/font_data.rs"
 
 SIZES = (12, 15, 22, 44)
-EXTRA = "ÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸàâäçéèêëîïôöùûüÿœŒ–—•←↑→↓◆✓×÷±°…‘’“”"
+EXTRA = "ÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸàâäçéèêëîïôöùûüÿœŒ–—−•←↑→↓◆✓×÷±°…‘’“”«»·⌫€²¬¨¤£µ§"
 CHARSET = "".join(chr(c) for c in range(32, 127)) + EXTRA
 CHARS = sorted(set(CHARSET))
 
@@ -24,8 +24,11 @@ CHARS = sorted(set(CHARSET))
 def bake(font_path: Path, size: int):
     font = ImageFont.truetype(str(font_path), size)
     ascent, descent = font.getmetrics()
-    baseline = ascent + 2
-    canvas_h = ascent + descent + 6
+    # Pillow's default TrueType anchor is "la" (left, ascender top): drawing at
+    # y=2 puts the ascender top at row 2, so the baseline sits at 2 + ascent.
+    top_y = 2
+    baseline = top_y + ascent
+    canvas_h = ascent + descent + top_y + 4
     glyphs = []
     for ch in CHARS:
         if font.getmask(ch).getbbox() is None:
@@ -34,7 +37,7 @@ def bake(font_path: Path, size: int):
             continue
         img = Image.new("L", (size * 3, canvas_h), 0)
         draw = ImageDraw.Draw(img)
-        draw.text((2, baseline), ch, font=font, fill=255)
+        draw.text((2, top_y), ch, font=font, fill=255)
         bbox = img.getbbox()
         if bbox is None:
             glyphs.append((ord(ch), 0, 0, 0, 0, round(font.getlength(" ")), b""))

@@ -14,8 +14,8 @@ pub static TICKS: AtomicU64 = AtomicU64::new(0);
 struct IdtEntry {
     offset_low: u16,
     selector: u16,
-    flags: u8,
     ist: u8,
+    flags: u8,
     offset_mid: u16,
     offset_high: u32,
     reserved: u32,
@@ -30,14 +30,15 @@ struct Idtr {
 static mut IDT: [IdtEntry; 256] = [IdtEntry {
     offset_low: 0,
     selector: 0,
-    flags: 0,
     ist: 0,
+    flags: 0,
     offset_mid: 0,
     offset_high: 0,
     reserved: 0,
 }; 256];
 
 global_asm!(
+    ".intel_syntax noprefix",
     ".altmacro",
     ".macro GEN n",
     "  .global isr_\\n",
@@ -93,19 +94,24 @@ global_asm!(
     "  pop rax",
     "  add rsp, 16",
     "  iretq",
+    ".att_syntax prefix",
 );
 
 #[repr(C)]
 struct InterruptFrame {
-    rax: u64, rbx: u64, rcx: u64, rdx: u64,
-    rsi: u64, rdi: u64, rbp: u64,
-    r8: u64, r9: u64, r10: u64, r11: u64,
-    r12: u64, r13: u64, r14: u64, r15: u64,
+    // Pushed last -> lowest address
+    r15: u64, r14: u64, r13: u64, r12: u64,
+    r11: u64, r10: u64, r9: u64, r8: u64,
+    rbp: u64, rdi: u64, rsi: u64, rdx: u64,
+    rcx: u64, rbx: u64, rax: u64,
     vector: u64,
     error_code: u64,
+    // CPU-pushed interrupt frame
     rip: u64,
     cs: u64,
     rflags: u64,
+    rsp: u64,
+    ss: u64,
 }
 
 #[unsafe(no_mangle)]
@@ -296,8 +302,8 @@ pub fn init() {
             IDT[i] = IdtEntry {
                 offset_low: addr as u16,
                 selector: 0x28, // Limine 64-bit code descriptor
-                flags: 0x8e,    // present, DPL 0, 64-bit interrupt gate
                 ist: 0,
+                flags: 0x8e,    // present, DPL 0, 64-bit interrupt gate
                 offset_mid: (addr >> 16) as u16,
                 offset_high: (addr >> 32) as u32,
                 reserved: 0,

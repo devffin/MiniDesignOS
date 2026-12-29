@@ -84,12 +84,40 @@ impl AboutApp {
             return None;
         }
         match ev.key {
-            KeyCode::Enter => match ctx.focus_index {
+            KeyCode::Enter => match *ctx.focus_index {
                 0 => Some(Command::OpenApp(crate::apps::AppKind::Settings)),
                 1 => Some(Command::CloseFocused),
                 _ => None,
             },
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::AppKind;
+
+    #[test]
+    fn layout_fits_without_button_overlap() {
+        let info = SystemInfo::default();
+        let theme = Theme::default();
+        let r = AppKind::About.default_rect(1280, 720);
+        let area = crate::gfx::canvas::Rect::new(r.x + 1, r.y + crate::wm::TITLE_H, r.w - 2, r.h - crate::wm::TITLE_H - 1);
+        let view = AboutApp::new().view(area, &theme, &info, 0);
+        let mut row_bottom = 0;
+        let mut button_top = i32::MAX;
+        for w in &view {
+            let wr = w.rect();
+            assert!(wr.bottom() <= area.bottom(), "widget overflows content: {:?}", wr);
+            if let Widget::Row { .. } = w {
+                row_bottom = row_bottom.max(wr.bottom());
+            }
+            if let Widget::Button { .. } = w {
+                button_top = button_top.min(wr.y);
+            }
+        }
+        assert!(row_bottom + 8 <= button_top, "rows end at {row_bottom}, buttons start at {button_top}");
     }
 }

@@ -18,6 +18,50 @@ pub fn enable_sse() {
     }
 }
 
+/// Disable the local APIC so legacy 8259 PIC IRQs reach the CPU directly.
+///
+/// Firmware (or the bootloader) may leave the LAPIC enabled with LINT0
+/// masked. In that state the PIC's INTR line is routed into the APIC's
+/// ExtINT input and silently dropped. Since this kernel is uniprocessor and
+/// uses the legacy PIC + PIT, we turn the LAPIC off and stay in PIC mode.
+pub fn disable_apic() {
+    const IA32_APIC_BASE: u32 = 0x1b;
+    unsafe {
+        let mut lo: u32;
+        let mut hi: u32;
+        asm!(
+            "rdmsr",
+            in("ecx") IA32_APIC_BASE,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+        // Leave x2APIC mode first if it was enabled.
+        if lo & (1 << 10) != 0 {
+            asm!(
+                "wrmsr",
+                in("ecx") IA32_APIC_BASE,
+                in("eax") lo & !(1 << 10),
+                in("edx") hi,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        // Clear the global APIC enable bit.
+        lo &= !(1 << 11) & !(1 << 10);
+        asm!(
+            "wrmsr",
+            in("ecx") IA32_APIC_BASE,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+        let mut cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4 &= !(1 << 11); // CR4.APIC
+        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+}
+
 static mut BRAND: [u8; 64] = [0; 64];
 
 pub fn cpu_brand() -> &'static str {
@@ -26,16 +70,18 @@ pub fn cpu_brand() -> &'static str {
             let eax: u32;
             let ecx: u32;
             let edx: u32;
+            // CPUID clobbers RBX, which LLVM may keep live. Stash/restore it
+            // with XCHG through an allocated temporary instead of push/pop,
+            // so the result survives whatever register the compiler picks.
             let ebx_out: u32;
             asm!(
-                "push rbx",
+                "xchg {tmp:e}, ebx",
                 "cpuid",
-                "mov {ebx_out:e}, ebx",
-                "pop rbx",
+                "xchg {tmp:e}, ebx",
                 inout("eax") *leaf => eax,
                 out("ecx") ecx,
                 out("edx") edx,
-                ebx_out = out(reg) ebx_out,
+                tmp = inout(reg) 0u32 => ebx_out,
             );
             let mut bytes = [0u8; 16];
             bytes[0..4].copy_from_slice(&eax.to_le_bytes());

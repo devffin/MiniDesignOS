@@ -186,7 +186,6 @@ pub struct CalculatorApp {
     entry: Option<String>,
     pending: Option<Op>,
     error: bool,
-    focus: usize,
 }
 
 impl CalculatorApp {
@@ -196,7 +195,6 @@ impl CalculatorApp {
             entry: None,
             pending: None,
             error: false,
-            focus: 0,
         }
     }
 
@@ -340,7 +338,8 @@ impl CalculatorApp {
 
         let grid_top = area.y + 104;
         let gap = 8;
-        let row_h = ((area.bottom() - grid_top - 20) / 5).max(36);
+        // Five rows plus four gaps and a 16px bottom margin must fit in `area`.
+        let row_h = ((area.bottom() - grid_top - 16 - 4 * gap) / 5).max(36);
         let cell_w = (w - 3 * gap) / 4;
         for (idx, &label) in KEYS.iter().enumerate() {
             let row = idx / 4;
@@ -374,16 +373,19 @@ impl CalculatorApp {
         if !ev.pressed || ev.alt || ev.ctrl {
             return None;
         }
+        let count = KEYS.len();
+        let focus = &mut *ctx.focus_index;
         match ev.key {
-            KeyCode::Up => { self.focus = (self.focus + KEYS.len() - 4) % KEYS.len(); return None; }
-            KeyCode::Down => { self.focus = (self.focus + 4) % KEYS.len(); return None; }
-            KeyCode::Left => { self.focus = (self.focus + KEYS.len() - 1) % KEYS.len(); return None; }
-            KeyCode::Right => { self.focus = (self.focus + 1) % KEYS.len(); return None; }
-            KeyCode::Enter => { self.press(KEYS[self.focus]); return None; }
+            KeyCode::Up => { *focus = (*focus + count - 4) % count; return None; }
+            KeyCode::Down => { *focus = (*focus + 4) % count; return None; }
+            KeyCode::Left => { *focus = (*focus + count - 1) % count; return None; }
+            KeyCode::Right => { *focus = (*focus + 1) % count; return None; }
+            KeyCode::Enter => { self.press(KEYS[*focus % count]); return None; }
             KeyCode::Backspace => { self.press("⌫"); return None; }
             KeyCode::Escape => { self.press("C"); return None; }
-            KeyCode::Minus => { self.press("−"); return None; }
-            KeyCode::Slash => { self.press("÷"); return None; }
+            // Physical minus/slash positions differ per layout (AZERTY puts
+            // `)` and `!` there), so typed() resolves '-' '+' '*' '/' '='
+            // uniformly below for both layouts.
             _ => {}
         }
         if let Some(ch) = ev.typed(*ctx.layout) {
@@ -443,5 +445,28 @@ mod tests {
         assert_eq!(eval_expr("10 / 4").as_deref(), Some("2.5"));
         assert_eq!(eval_expr("1 / 3").as_deref(), Some("0.3333"));
         assert_eq!(eval_expr("1 / 0"), None);
+    }
+
+    #[test]
+    fn arrow_keys_move_shared_focus() {
+        let info = crate::wm::SystemInfo::default();
+        let mut theme = crate::gfx::theme::Theme::default();
+        let mut layout = crate::input::Layout::Azerty;
+        let mut focus = 0usize;
+        let mut calc = CalculatorApp::new();
+        let mut ctx = AppContext {
+            theme: &mut theme,
+            layout: &mut layout,
+            info: &info,
+            ticks: 0,
+            focus_index: &mut focus,
+            log: |_| {},
+        };
+        let key = |key| KeyEvent { key, alt: false, ctrl: false, shift: false, altgr: false, pressed: true };
+        // Focus starts on C; Down moves to the "7" key in the second row.
+        calc.on_key(key(KeyCode::Down), &mut ctx);
+        assert_eq!(*ctx.focus_index, 4);
+        calc.on_key(key(KeyCode::Enter), &mut ctx);
+        assert_eq!(calc.display(), "7");
     }
 }

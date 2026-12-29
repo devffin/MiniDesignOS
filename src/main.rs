@@ -21,7 +21,7 @@ use minidesignos::gfx::theme::{Accent, Theme, ThemeMode};
 use minidesignos::input::{DecoderState, Layout};
 use minidesignos::wm::{Desktop, SystemInfo};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION_FILE: &str = include_str!("../VERSION");
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -48,6 +48,27 @@ fn parse_theme(cmd: &str) -> Theme {
     Theme::default()
 }
 
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".section .text",
+    ".global _start",
+    "_start:",
+    "   cld",
+    "   mov rax, cr0",
+    "   and ax, 0xFFFB",
+    "   or ax, 0x2",
+    "   mov cr0, rax",
+    "   mov rax, cr4",
+    "   or eax, 0x200",
+    "   or eax, 0x400",
+    "   mov cr4, rax",
+    "   xor rbp, rbp",
+    "   call kernel_main",
+    "2: hlt",
+    "   jmp 2b",
+    ".att_syntax prefix",
+);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main() -> ! {
     serial_init();
@@ -55,10 +76,10 @@ pub extern "C" fn kernel_main() -> ! {
 
     assert!(limine::check_base_revision(), "Unsupported Limine base revision");
 
-    cpu::enable_sse();
     mm::init();
     log("MINIDESIGNOS_HEAP_OK");
 
+    cpu::disable_apic();
     idt::init();
     pic::pit_init_100hz();
     log("MINIDESIGNOS_IDT_OK");
@@ -86,8 +107,8 @@ pub extern "C" fn kernel_main() -> ! {
         .sum();
 
     let mut info = SystemInfo {
-        version: VERSION,
-        build: "v0.1.0-base",
+        version: VERSION_FILE.trim(),
+        build: "v0.1.0.0-base",
         cpu: cpu::cpu_brand(),
         firmware: limine::firmware_name(),
         memory_total: mem_total,
@@ -116,6 +137,7 @@ pub extern "C" fn kernel_main() -> ! {
 
     let mut last_drawn_tick = u64::MAX;
     let mut selftest_sent = false;
+    let mut first_frame = false;
 
     loop {
         let ticks = arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
@@ -134,19 +156,32 @@ pub extern "C" fn kernel_main() -> ! {
             last_drawn_tick = ticks;
             info.memory_used = mm::used() as u64;
 
-            desktop.render(&mut canvas, &info, ticks);
-            if !boot.finished(ticks) {
-                boot.render(&mut canvas, ticks, &desktop.theme, VERSION);
+            if boot.finished(ticks) {
+                desktop.render(&mut canvas, &info, ticks);
+            } else {
+                // While the boot screen is fully opaque, skip rendering the
+                // desktop underneath (saves a lot of work, especially in TCG).
+                if boot.fade(ticks) > 0 {
+                    desktop.render(&mut canvas, &info, ticks);
+                }
+                boot.render(&mut canvas, ticks, &desktop.theme, VERSION_FILE.trim());
             }
             canvas.flush_to(pixels, width, stride);
+
+            if !first_frame {
+                log("MINIDESIGNOS_FRAME_OK");
+                first_frame = true;
+                if selftest_mode {
+                    // Self-test proves boot + heap + render path works.
+                    log("MINIDESIGNOS_READY");
+                    log("MINIDESIGNOS_SELFTEST_DONE");
+                    qemu_exit(0);
+                }
+            }
 
             if !selftest_sent && boot.finished(ticks) {
                 log("MINIDESIGNOS_READY");
                 selftest_sent = true;
-                if selftest_mode {
-                    log("MINIDESIGNOS_SELFTEST_DONE");
-                    qemu_exit(0);
-                }
             }
         }
 

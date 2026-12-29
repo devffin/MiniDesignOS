@@ -102,18 +102,50 @@ impl SettingsApp {
             return None;
         }
         if ev.key == KeyCode::Enter {
-            return match ctx.focus_index {
-                0 => Some(Command::ToggleTheme), // Sombre
-                1 => Some(Command::ToggleTheme), // Clair
-                2 => Some(Command::SetAccent(Accent::Blue)),
-                3 => Some(Command::SetAccent(Accent::Purple)),
-                4 => Some(Command::SetAccent(Accent::Green)),
-                5 => Some(Command::SetAccent(Accent::Coral)),
-                6 | 7 => Some(Command::ToggleLayout),
+            return match *ctx.focus_index {
+                // Apply the explicit choice rather than blindly toggling, so
+                // activating the already-selected option is a no-op.
+                0 if ctx.theme.mode != ThemeMode::Dark => Some(Command::ToggleTheme),
+                1 if ctx.theme.mode != ThemeMode::Light => Some(Command::ToggleTheme),
+                2 if ctx.theme.accent != Accent::Blue => Some(Command::SetAccent(Accent::Blue)),
+                3 if ctx.theme.accent != Accent::Purple => Some(Command::SetAccent(Accent::Purple)),
+                4 if ctx.theme.accent != Accent::Green => Some(Command::SetAccent(Accent::Green)),
+                5 if ctx.theme.accent != Accent::Coral => Some(Command::SetAccent(Accent::Coral)),
+                6 if *ctx.layout != Layout::Azerty => Some(Command::ToggleLayout),
+                7 if *ctx.layout != Layout::Qwerty => Some(Command::ToggleLayout),
                 8 => Some(Command::CloseFocused),
                 _ => None,
             };
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::AppKind;
+
+    #[test]
+    fn layout_fits_without_footer_overlap() {
+        let info = SystemInfo::default();
+        let theme = Theme::default();
+        let r = AppKind::Settings.default_rect(1280, 720);
+        let area = crate::gfx::canvas::Rect::new(r.x + 1, r.y + crate::wm::TITLE_H, r.w - 2, r.h - crate::wm::TITLE_H - 1);
+        let view = SettingsApp::new().view(area, &theme, &info, Layout::Azerty);
+        let mut row_bottom = 0;
+        let mut footer_top = i32::MAX;
+        for w in &view {
+            let wr = w.rect();
+            assert!(wr.bottom() <= area.bottom(), "widget overflows content: {:?}", wr);
+            assert!(wr.right() <= area.right(), "widget overflows horizontally: {:?}", wr);
+            if let Widget::Row { .. } = w {
+                row_bottom = row_bottom.max(wr.bottom());
+            }
+            if let Widget::Label { font: FontId::Tiny, .. } = w {
+                footer_top = footer_top.min(wr.y);
+            }
+        }
+        assert!(row_bottom + 8 <= footer_top, "shortcut rows end at {row_bottom}, footer starts at {footer_top}");
     }
 }

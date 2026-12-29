@@ -1,4 +1,4 @@
-﻿//! In-kernel sanity checks executed on every boot (also asserted by CI).
+//! In-kernel sanity checks executed on every boot (also asserted by CI).
 
 use crate::arch::port::log;
 use minidesignos::apps::calculator::{eval_expr, format_fixed, CalculatorApp};
@@ -19,12 +19,17 @@ pub fn run() -> usize {
     assert!(FontId::Hero.set().glyph('A').is_some());
     checks += 1;
 
+    // 1b. CPUID brand string must be clean printable ASCII (RBX clobber guard).
+    let brand = crate::arch::cpu::cpu_brand();
+    assert!(!brand.is_empty() && brand.bytes().all(|b| (0x20..0x7f).contains(&b)));
+    checks += 1;
+
     // 2. Fixed-point calculator & expression evaluator.
     assert_eq!(eval_expr("2 + 3 * 4").as_deref(), Some("14"));
     assert_eq!(eval_expr("10 / 4").as_deref(), Some("2.5"));
     assert_eq!(format_fixed(125_000), "12.5");
     let mut calc = CalculatorApp::new();
-    for k in ["7", "Ã—", "8", "="] { calc.press(k); }
+    for k in ["7", "×", "8", "="] { calc.press(k); }
     assert_eq!(calc.view(Rect::new(0, 0, 300, 400), &Theme::default()).len() > 0, true);
     checks += 2;
 

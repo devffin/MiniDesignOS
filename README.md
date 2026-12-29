@@ -1,5 +1,7 @@
 # MiniDesignOS
 
+> Current version: **0.1.0.0** (pre-1.0, unstable base)
+
 MiniDesignOS is a tiny, design-first **x86_64 operating system** with a homemade Rust kernel.  
 Temporary project name: **MiniDesignOS**.
 
@@ -10,8 +12,9 @@ The current base focuses on a premium minimal boot experience and a small keyboa
 - Simple window manager (no wallpaper, no mouse)
 - Menu bar + keyboard shortcuts
 - Switchable look: **dark/light** theme + accent color
-- Built-in apps (French UI): **? propos**, **Terminal**, **Calculateur**, **Param?tres**
-- CI that builds/tests and publishes the bootable ISO artifact
+- Built-in apps (French UI): **À propos**, **Terminal**, **Calculateur**, **Paramètres**
+- AZERTY (default) and QWERTY layouts, including AltGr symbols and numeric keypad input
+- CI that builds/tests and publishes the bootable ISOs as artifacts
 
 > UI language: French.  
 > Project documentation/code comments: English.
@@ -26,40 +29,44 @@ The current base focuses on a premium minimal boot experience and a small keyboa
 
 | Shortcut | Action |
 |---|---|
-| `Alt + F1` | Open **? propos** |
+| `Alt + F1` | Open **À propos** |
 | `Alt + F2` | Open **Terminal** |
 | `Alt + F3` | Open **Calculateur** |
-| `Alt + F4` | Open **Param?tres** |
+| `Alt + F4` | Open **Paramètres** |
 | `Alt + Tab` | Cycle focused window |
 | `Alt + Q` | Close focused window |
 | `Alt + Space` | Open system menu |
 | `Alt + M` | Toggle dark/light theme |
 | `Alt + L` | Toggle AZERTY/QWERTY layout |
 | `Alt + Arrows` | Move focused window |
-| `Alt + Del` | Shutdown (QEMU exit in VM) |
+| `Alt + Suppr` | Shutdown (QEMU exit in VM) |
 | `Tab` / `Enter` | Navigate / activate controls inside apps |
+| `Arrows` | Move inside app controls (e.g. calculator grid) |
 
-Terminal commands: `aide`, `infos`, `apps`, `ouvrir <app>`, `calc <expr>`, `theme sombre|clair`, `accent bleu|violet|?meraude|corail`, `clavier azerty|qwerty`, `tempo`, `clear`, `eteindre`.
+Terminal commands: `aide`, `infos`, `apps`, `ouvrir <app>`, `calc <expr>`, `theme sombre|clair`, `accent bleu|violet|émeraude|corail`, `clavier azerty|qwerty`, `tempo`, `clear`, `eteindre`.
+
+On AZERTY, digits are typed with `Shift` + the number row; `AltGr` gives symbols such as `@`, `#`, `[`, `]`, `{`, `}` and `€`. The numeric keypad always enters digits and operators.
 
 ## Project layout
 
 ```text
 .
-??? src/
-?   ??? main.rs          # kernel entry (Limine requests, boot, main loop)
-?   ??? limine.rs        # Limine protocol responses
-?   ??? mm.rs            # small heap allocator
-?   ??? boot.rs          # premium boot screen
-?   ??? selftest.rs      # in-kernel sanity checks
-?   ??? arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/serial
-?   ??? gfx/             # framebuffer canvas, theme, widgets, baked font atlas
-?   ??? apps/            # built-in apps
-?   ??? wm.rs            # keyboard window manager/compositor
-??? assets/fonts/        # Inter (OFL-1.1)
-??? tools/               # Limine fetch, ISO builder, font bake script
-??? limine.conf          # boot entries (normal + self-test)
-??? linker.ld
-??? .github/workflows/   # CI build/test + ISO artifact/release
+├── src/
+│   ├── main.rs          # kernel entry (Limine requests, boot, main loop)
+│   ├── limine.rs        # Limine protocol responses
+│   ├── mm.rs            # small heap allocator
+│   ├── boot.rs          # premium boot screen
+│   ├── selftest.rs      # in-kernel sanity checks
+│   ├── arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/serial
+│   ├── gfx/             # framebuffer canvas, theme, widgets, baked font atlas
+│   ├── apps/            # built-in apps
+│   ├── input.rs         # PS/2 scancode decoder + AZERTY/QWERTY layouts
+│   └── wm.rs            # keyboard window manager/compositor
+├── assets/fonts/        # Inter (OFL-1.1)
+├── tools/               # Limine fetch, ISO builder, font bake script
+├── limine.conf          # boot entries (normal + self-test)
+├── linker.ld
+└── .github/workflows/   # CI build/test + ISO artifact/release
 ```
 
 ## Build (Linux / WSL)
@@ -67,7 +74,7 @@ Terminal commands: `aide`, `infos`, `apps`, `ouvrir <app>`, `calc <expr>`, `them
 Prerequisites:
 
 - Rust nightly (`rust-src`, target `x86_64-unknown-none`)
-- `xorriso`, `make`, `curl`, `tar` (for ISO)
+- `xorriso`, `make`, `curl`, `tar`, `xz-utils`, Python 3 with Pillow (for regenerating fonts)
 - `qemu-system-x86_64` (optional, for local run)
 
 ```bash
@@ -77,18 +84,24 @@ make test
 # build kernel + bootable ISO
 make iso
 
-# run in QEMU
+# build the ISO that boots straight into self-test mode
+make selftest-iso
+
+# run in QEMU (GTK window; override with QEMU_DISPLAY=none for headless)
 make qemu
 ```
 
-The ISO is created as `MiniDesignOS.iso` (hybrid BIOS/UEFI via Limine).
+The ISO is created as `MiniDesignOS.iso` (hybrid BIOS/UEFI via Limine).  
+On Windows, `make test` and `make kernel` work natively, while `make iso`, `make selftest-iso` and `make qemu` delegate the ISO build to WSL. `QEMU_DISPLAY` defaults to `gtk` because the SDL backend can crash on some Windows QEMU builds.
 
 ## Self-test mode
 
-The boot entry **MiniDesignOS (Self-test)** runs kernel sanity checks and exits QEMU after success.  
+`make selftest-iso` builds `MiniDesignOS-selftest.iso`, which appends `selftest` to the boot cmdline (the second entry in `limine.conf` does the same). It runs kernel sanity checks, renders the first frame, logs the markers below, and exits QEMU through `isa-debug-exit` (QEMU exit code `1` means success because the guest writes `0`).  
 Serial markers used by CI:
 
 - `MINIDESIGNOS_BOOT`
+- `MINIDESIGNOS_HEAP_OK`
+- `MINIDESIGNOS_IDT_OK`
 - `MINIDESIGNOS_SELFTEST_OK`
 - `MINIDESIGNOS_UI_READY`
 - `MINIDESIGNOS_READY`
@@ -96,10 +109,19 @@ Serial markers used by CI:
 
 ## GitHub Actions / releases
 
-- **CI (`.github/workflows/ci.yml`)**: runs on push/PR, executes unit tests, builds the ISO, runs a headless QEMU self-test, and uploads `MiniDesignOS.iso` as a workflow artifact.
-- **Release (`.github/workflows/release.yml`)**: runs on version tags (`v*`) and attaches the ISO to the GitHub Release.
+- **CI (`.github/workflows/ci.yml`)**: runs unit tests, builds both ISOs, runs the headless QEMU self-test, and uploads `MiniDesignOS.iso` + `MiniDesignOS-selftest.iso` as workflow artifacts.
+- **Release (`.github/workflows/release.yml`)**: runs on version tags (`v*`) and attaches the ISOs and self-test log to the GitHub Release.
 
-This means every PR gets a downloadable ISO artifact, and every tagged version publishes an ISO.
+This means every PR gets downloadable ISO artifacts, and every tagged version publishes ISOs.
+
+## Branch / release workflow
+
+- `agent` — agent working branch (every file change is pushed here)
+- `dev` — unstable / unverified builds
+- `beta` — near-finished builds
+- `main` — stable releases only
+
+Versioning starts at **0.x.x.x** (no 1.0.0 until a stable release). PR flow: `agent` -> `dev` (unstable/unverified) / `beta` (beta) / `main` (stable release).
 
 ## Design notes
 
@@ -107,6 +129,7 @@ This means every PR gets a downloadable ISO artifact, and every tagged version p
 - The UI is rendered by a small software compositor into a back buffer, then flushed to the Limine framebuffer.
 - The calculator uses fixed-point integer math (no floating-point formatting dependency in the kernel path).
 - The font is pre-baked at build-tool time (`tools/gen_font.py`) from Inter (SIL OFL 1.1), keeping runtime simple.
+- The kernel runs with the legacy 8259 PIC + PIT in uniprocessor mode and disables the local APIC so IRQ0/IRQ1 are delivered reliably under QEMU/TCG/WHPX.
 
 ## Roadmap (next)
 

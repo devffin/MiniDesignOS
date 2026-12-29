@@ -325,6 +325,7 @@ pub extern "C" fn kernel_main() -> ! {
     let mut last_ntp_sync_tick: Option<u64> = None;
     let mut last_rx = 0u64;
     let mut last_tx = 0u64;
+    let mut last_image_revision = desktop.net.image_revision();
     // Optional deterministic HTTP check: `nettest=http://host:port/path`.
     let nettest_url: Option<&str> = cmdline
         .split_whitespace()
@@ -414,6 +415,13 @@ pub extern "C" fn kernel_main() -> ! {
             if desktop.net.rx_frames != last_rx || desktop.net.tx_frames != last_tx {
                 last_rx = desktop.net.rx_frames;
                 last_tx = desktop.net.tx_frames;
+                dirty = true;
+            }
+            // A decoded image (including local data URIs, which produce no
+            // network frames) invalidates the browser layout and the frame.
+            let image_revision = desktop.net.image_revision();
+            if image_revision != last_image_revision {
+                last_image_revision = image_revision;
                 dirty = true;
             }
             if let Some(url) = nettest_url {

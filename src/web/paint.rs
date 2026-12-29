@@ -277,6 +277,52 @@ fn paint_one(canvas: &mut Canvas<'_>, rect: Rect, pb: &PaintBox, clip: Rect) {
                 }
             }
         }
+        PaintKind::Image { image, content } => {
+            draw_box_visual(canvas, rect, &pb.style, clip);
+            // `content` and `rect` are both document-space; apply the same
+            // viewport/scroll delta that moved the border box.
+            let dst = Rect::new(
+                content.x + (rect.x - pb.rect.x),
+                content.y + (rect.y - pb.rect.y),
+                content.w,
+                content.h,
+            );
+            blit_image(canvas, image, dst);
+        }
+    }
+}
+
+/// Nearest-neighbour scale `image` into `dst`, alpha-blending each source pixel
+/// onto the canvas. Pixels outside the canvas clip are skipped.
+fn blit_image(canvas: &mut Canvas<'_>, image: &crate::image::Image, dst: Rect) {
+    if dst.w <= 0 || dst.h <= 0 || image.width == 0 || image.height == 0 {
+        return;
+    }
+    let visible = dst.intersect(canvas.clip);
+    if visible.is_empty() {
+        return;
+    }
+    let iw = image.width as i64;
+    let ih = image.height as i64;
+    let dw = dst.w as i64;
+    let dh = dst.h as i64;
+    for py in visible.y..visible.bottom() {
+        let sy = ((((py - dst.y) as i64) * ih) / dh).clamp(0, ih - 1) as usize;
+        let row = sy * image.width as usize;
+        for px in visible.x..visible.right() {
+            let sx = ((((px - dst.x) as i64) * iw) / dw).clamp(0, iw - 1) as usize;
+            let off = (row + sx) * 4;
+            let alpha = image.pixels[off + 3];
+            if alpha == 0 {
+                continue;
+            }
+            let color = Rgb {
+                r: image.pixels[off],
+                g: image.pixels[off + 1],
+                b: image.pixels[off + 2],
+            };
+            canvas.blend(px, py, color, alpha);
+        }
     }
 }
 
@@ -309,4 +355,76 @@ pub fn link_node_at(layout: &Layout, x: i32, y: i32) -> Option<super::dom::NodeI
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::{Image, ImageMap};
+    use crate::web::render_document_with_images;
+    use alloc::rc::Rc;
+    use alloc::vec;
+
+    fn px(buf: &[u32], stride: usize, x: usize, y: usize) -> (u8, u8, u8) {
+        let p = buf[y * stride + x];
+        (((p >> 16) & 0xff) as u8, ((p >> 8) & 0xff) as u8, (p & 0xff) as u8)
+    }
+
+    fn sample_image() -> Rc<Image> {
+        // 2x2: red | transparent green / half-blue | white
+        let pixels = vec![
+            255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 128, 255, 255, 255, 255,
+        ];
+        Rc::new(Image::new(2, 2, pixels).unwrap())
+    }
+
+    #[test]
+    fn paints_scaled_images_with_alpha_and_scroll_clip() {
+        let mut map = ImageMap::new();
+        map.insert("http://example.test/i.png".to_string(), sample_image());
+        let html = "<html><head><style>body{margin:0;background:#000000}img{display:block;width:4px;height:4px}</style></head><body><img src=\"i.png\"></body></html>";
+        let layout = render_document_with_images(html, 12, 12, &map, "http://example.test/page.html");
+        let mut buf = vec![0u32; 12 * 12];
+        let mut canvas = Canvas::new(&mut buf, 12, 12, 12, 16, 8, 0);
+        paint(&mut canvas, &layout, Rect::new(0, 0, 12, 12), 0);
+        assert_eq!(px(&buf, 12, 0, 0), (255, 0, 0), "top-left quadrant red");
+        assert_eq!(px(&buf, 12, 1, 1), (255, 0, 0), "scaled nearest neighbour");
+        assert_eq!(px(&buf, 12, 3, 0), (0, 0, 0), "transparent source keeps background");
+        assert_eq!(px(&buf, 12, 0, 3), (0, 0, 128), "half-transparent blue over black");
+        assert_eq!(px(&buf, 12, 3, 3), (255, 255, 255), "bottom-right white");
+        assert_eq!(px(&buf, 12, 6, 6), (0, 0, 0), "outside image box");
+
+        // Scroll by two rows: the top half scrolls out of the viewport and the
+        // bottom source row (blue/white) lands on the first visible pixels.
+        let mut buf = vec![0u32; 12 * 12];
+        let mut canvas = Canvas::new(&mut buf, 12, 12, 12, 16, 8, 0);
+        paint(&mut canvas, &layout, Rect::new(0, 0, 12, 12), 2);
+        assert_eq!(px(&buf, 12, 0, 0), (0, 0, 128));
+        assert_eq!(px(&buf, 12, 3, 0), (255, 255, 255));
+        assert_eq!(px(&buf, 12, 0, 3), (0, 0, 0), "image scrolled away below its box");
+    }
+
+    #[test]
+    fn image_content_rect_honours_border_and_padding() {
+        let mut map = ImageMap::new();
+        map.insert("http://example.test/i.png".to_string(), sample_image());
+        let html = "<html><head><style>body{margin:0;background:#000000}img{display:block;width:4px;height:4px;padding:3px;border:2px solid #ffffff;background:#000000}</style></head><body><img src=\"i.png\"></body></html>";
+        let layout = render_document_with_images(html, 20, 20, &map, "http://example.test/page.html");
+        let pb = layout.boxes.iter().find(|b| matches!(b.kind, PaintKind::Image { .. })).unwrap();
+        assert_eq!((pb.rect.w, pb.rect.h), (14, 14), "rect {:?}", pb.rect);
+        match &pb.kind {
+            PaintKind::Image { content, .. } => {
+                assert_eq!((content.x, content.y, content.w, content.h), (5, 5, 4, 4));
+            }
+            _ => unreachable!(),
+        }
+        let mut buf = vec![0u32; 20 * 20];
+        let mut canvas = Canvas::new(&mut buf, 20, 20, 20, 16, 8, 0);
+        paint(&mut canvas, &layout, Rect::new(0, 0, 20, 20), 0);
+        assert_eq!(px(&buf, 20, 0, 0), (255, 255, 255), "border corner");
+        assert_eq!(px(&buf, 20, 3, 3), (0, 0, 0), "padding area background");
+        assert_eq!(px(&buf, 20, 5, 5), (255, 0, 0), "image content starts at 5,5");
+        assert_eq!(px(&buf, 20, 8, 8), (255, 255, 255), "bottom-right image pixel");
+        assert_eq!(px(&buf, 20, 10, 10), (0, 0, 0), "outside the image box");
+    }
 }

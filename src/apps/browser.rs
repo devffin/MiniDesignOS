@@ -24,7 +24,8 @@ const QUICK_URL: &str = "https://example.com/";
 const PAGE_MARGIN: i32 = 16;
 
 struct CachedLayout {
-    key: (u64, u64, i32, i32),
+    /// `(page generation, DOM revision, image cache revision, width, height)`.
+    key: (u64, u64, u64, i32, i32),
     layout: Rc<web::Layout>,
 }
 
@@ -82,7 +83,7 @@ impl BrowserApp {
     /// its inline scripts once. Subsequent frames reuse the same runtime so
     /// variables and event listeners survive between clicks.
     fn ensure_scripts(&self, net: &NetStack, viewport_w: i32, viewport_h: i32) {
-        let http = &net.http;
+        let http = net.display_http();
         let Some(html) = http.page.as_ref().and_then(|p| p.html.as_ref()) else {
             return;
         };
@@ -116,7 +117,7 @@ impl BrowserApp {
         });
     }
 
-    fn layout_for(&self, html: &str, generation: u64, w: i32, h: i32) -> Rc<web::Layout> {
+    fn layout_for(&self, net: &NetStack, html: &str, generation: u64, w: i32, h: i32) -> Rc<web::Layout> {
         let live = {
             let st = self.scripts.borrow();
             match st.as_ref() {
@@ -124,25 +125,42 @@ impl BrowserApp {
                 _ => None,
             }
         };
+        let images = net.images();
+        let image_revision = net.image_revision();
+        let base_url = net.display_http().url.as_str();
+        let width = w.max(1);
+        let height = h.max(1);
         let (key, layout) = match live {
             Some((dom, revision)) => {
-                let key = (generation, revision, w.max(1), h.max(1));
+                let key = (generation, revision, image_revision, width, height);
                 if let Some(cached) = self.layout_cache.borrow().as_ref() {
                     if cached.key == key {
                         return cached.layout.clone();
                     }
                 }
-                let layout = Rc::new(web::render_dom(&dom.borrow(), key.2, key.3));
+                let layout = Rc::new(web::render_dom_with_images(
+                    &dom.borrow(),
+                    width,
+                    height,
+                    images,
+                    base_url,
+                ));
                 (key, layout)
             }
             None => {
-                let key = (generation, 0, w.max(1), h.max(1));
+                let key = (generation, 0, image_revision, width, height);
                 if let Some(cached) = self.layout_cache.borrow().as_ref() {
                     if cached.key == key {
                         return cached.layout.clone();
                     }
                 }
-                let layout = Rc::new(web::render_document(html, key.2, key.3));
+                let layout = Rc::new(web::render_document_with_images(
+                    html,
+                    width,
+                    height,
+                    images,
+                    base_url,
+                ));
                 (key, layout)
             }
         };
@@ -154,7 +172,7 @@ impl BrowserApp {
     }
 
     fn follow_href(&mut self, href: &str, ctx: &mut AppContext<'_>, marker: &str) -> bool {
-        let Ok(base) = parse_url(&ctx.net.http.url) else {
+        let Ok(base) = parse_url(&ctx.net.display_http().url) else {
             return false;
         };
         let Some(target) = resolve_href(&base, href) else {
@@ -168,10 +186,11 @@ impl BrowserApp {
     /// Follow a pending `location.href = ...` / `window.location` assignment
     /// made by a script. Returns true when navigation started.
     fn flush_pending_navigation(&mut self, ctx: &mut AppContext<'_>) -> bool {
+        let displayed_generation = ctx.net.display_http().generation;
         let pending = {
             let mut st = self.scripts.borrow_mut();
             match st.as_mut() {
-                Some(s) if s.generation == ctx.net.http.generation => {
+                Some(s) if s.generation == displayed_generation => {
                     s.runtime.take_pending_navigation()
                 }
                 _ => None,
@@ -192,7 +211,7 @@ impl BrowserApp {
         if self.flush_pending_navigation(ctx) {
             return true;
         }
-        if ctx.net.http.page.as_ref().and_then(|p| p.html.as_ref()).is_none() {
+        if ctx.net.display_http().page.as_ref().and_then(|p| p.html.as_ref()).is_none() {
             return false;
         }
         let reading = self.reading_rect.get();
@@ -200,7 +219,7 @@ impl BrowserApp {
             return false;
         }
         self.ensure_scripts(&ctx.net, reading.w, reading.h);
-        let generation = ctx.net.http.generation;
+        let generation = ctx.net.display_http().generation;
         let cached = self.layout_cache.borrow().as_ref().and_then(|c| {
             if c.key.0 == generation {
                 Some(c.layout.clone())
@@ -261,7 +280,7 @@ impl BrowserApp {
         ctx.net.request(url, ctx.ticks);
         *self.input.borrow_mut() = url.trim().to_string();
         self.scroll.set(0);
-        self.seen_generation.set(ctx.net.http.generation);
+        self.seen_generation.set(ctx.net.display_http().generation);
         // A new request always starts at the top of the reader.
         self.max_scroll.set(0);
     }
@@ -301,7 +320,9 @@ impl BrowserApp {
         let go_w = 78;
         let gap = 8;
 
-        let http = &net.http;
+        // While image assets are fetched in the background, `display_http()`
+        // keeps showing the page session instead of the asset request.
+        let http = net.display_http();
         // A request started elsewhere (Terminal `web`, `nettest=`, another
         // window) bumps the generation: reset the reader and mirror the URL.
         if http.generation != self.seen_generation.get() {
@@ -345,9 +366,13 @@ impl BrowserApp {
             style: ButtonStyle::Secondary,
         });
 
-        let status_text = Self::online_prefix(net);
+        let mut status_text = Self::online_prefix(net);
+        let pending_images = net.images_pending();
+        if pending_images > 0 {
+            status_text = format!("{} · {} image(s)…", status_text, pending_images);
+        }
         let status_rect = Rect::new(x, row_y, w - scroll_btn_w * 2 - 18, row_h);
-        if net.http.state == HttpState::Failed || net.status().phase == NetPhase::Failed {
+        if http.state == HttpState::Failed || net.status().phase == NetPhase::Failed {
             out.push(Widget::Accent {
                 text: status_text,
                 rect: status_rect,
@@ -400,7 +425,7 @@ impl BrowserApp {
                 // Real HTML/CSS rendering: run inline scripts once, then lay
                 // out the live DOM for the current reading viewport.
                 self.ensure_scripts(net, reading.w, reading.h);
-                let layout = self.layout_for(html, http.generation, reading.w, reading.h);
+                let layout = self.layout_for(net, html, http.generation, reading.w, reading.h);
                 let max_scroll = (layout.height - reading.h).max(0);
                 let scroll = self.scroll.get().clamp(0, max_scroll);
                 self.scroll.set(scroll);
@@ -572,7 +597,7 @@ impl BrowserApp {
                 &mut out,
                 &mut y,
                 &mut total_h,
-                "HTTPS : TLS 1.3 · TLS 1.2 · RSA · X25519 · certificats vérifiés. JavaScript intégré : DOM, événements, fonctions, boucles, JSON et Math ; sans minuterie, fetch, modules ni scripts externes. Polices et images distantes non prises en charge ; les images s'affichent en légende.".to_string(),
+                "HTTPS : TLS 1.3 · TLS 1.2 · RSA · X25519 · certificats vérifiés. JavaScript intégré : DOM, événements, fonctions, boucles, JSON et Math ; sans minuterie, fetch, modules ni scripts externes. Images prises en charge : PNG, JPEG, GIF, BMP, ICO, MDI et data URI ; les autres formats restent en légende.".to_string(),
                 FontId::Small,
                 true,
                 19,
@@ -992,6 +1017,65 @@ mod tests {
         assert_eq!(net_mut.http.generation, 2);
         assert_eq!(net_mut.http.url, "https://example.com/dir/page2.html");
         assert!(!app.scripts.borrow().as_ref().map(|s| s.runtime.has_pending_navigation()).unwrap_or(false));
+    }
+
+    #[test]
+    fn decoded_images_rebuild_cached_layout_and_render_as_images() {
+        let theme = Theme::default();
+        let html = "<html><head><style>body{margin:0}</style></head><body><img src=\"assets/pic.png\" alt=\"Photo\"></body></html>";
+        let mut net = loaded_html_page(NetStack::new(), html, "https://example.com/dir/page.html");
+        let app = BrowserApp::new();
+        let area = Rect::new(0, 0, 700, 500);
+
+        // Before the asset arrives the image is the alt placeholder card.
+        let view = app.view(area, &theme, &net);
+        let layout = view
+            .iter()
+            .find_map(|w| match w {
+                Widget::WebPage { layout, .. } => Some(layout.clone()),
+                _ => None,
+            })
+            .expect("web page widget");
+        assert!(layout.boxes.iter().any(|b| matches!(b.kind, web::PaintKind::Placeholder { .. })));
+        assert!(!layout.boxes.iter().any(|b| matches!(b.kind, web::PaintKind::Image { .. })));
+
+        // A cached image bumps the revision and replaces the placeholder on
+        // the very next view without changing the page generation.
+        let pixels = alloc::vec![200u8; 24 * 12 * 4];
+        net.test_store_image(
+            "https://example.com/dir/assets/pic.png",
+            crate::image::Image::new(24, 12, pixels).unwrap(),
+        );
+        let view2 = app.view(area, &theme, &net);
+        let layout2 = view2
+            .iter()
+            .find_map(|w| match w {
+                Widget::WebPage { layout, .. } => Some(layout.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!Rc::ptr_eq(&layout, &layout2), "image arrival must invalidate the layout");
+        let img = layout2
+            .boxes
+            .iter()
+            .find(|b| matches!(b.kind, web::PaintKind::Image { .. }))
+            .expect("decoded image box");
+        assert_eq!((img.rect.w, img.rect.h), (24, 12));
+        assert!(!layout2
+            .boxes
+            .iter()
+            .any(|b| matches!(b.kind, web::PaintKind::Placeholder { .. })));
+
+        // Same revision + geometry reuses the cached Rc.
+        let view3 = app.view(area, &theme, &net);
+        let layout3 = view3
+            .iter()
+            .find_map(|w| match w {
+                Widget::WebPage { layout, .. } => Some(layout.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(Rc::ptr_eq(&layout2, &layout3));
     }
 
     #[test]

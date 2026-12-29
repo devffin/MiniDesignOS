@@ -196,6 +196,45 @@ pub fn run() -> usize {
         checks += 1;
     }
 
+    // 3e. Image decoders (PNG + native MDI) and image-aware web layout.
+    {
+        use minidesignos::image::{base64_decode, decode_with_format, mdi, Image, ImageFormat, ImageMap};
+        use minidesignos::web::layout::PaintKind;
+        let png = base64_decode(
+            b"iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAATElEQVR4nO2SMQoAIAwDT+iQsU+yL/dr4iB01E4ODoFycBlCG9AdDUekxCkzXANESsA5M7wur9tSwbWcC6Ii74KoyovZH5E/oh74xAntbj1WLgoAwAAAAABJRU5ErkJggg==",
+            1024,
+        )
+        .expect("data URI base64");
+        let (img, fmt) = decode_with_format(&png).expect("PNG decode");
+        assert_eq!(fmt, ImageFormat::Png);
+        assert_eq!((img.width, img.height), (16, 16));
+        assert_eq!(img.pixel(3, 2), [48, 32, 40, 64]);
+        let sample = Image::new(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 128]).expect("image");
+        let encoded = mdi::encode(&sample, mdi::MdiFormat::Rgba32).expect("MDI encode");
+        let (decoded, mdi_fmt) = decode_with_format(&encoded).expect("MDI decode");
+        assert_eq!(mdi_fmt, ImageFormat::Mdi);
+        assert_eq!(decoded, sample);
+        let mut map = ImageMap::new();
+        map.insert(
+            alloc::string::String::from("http://example.test/a.png"),
+            alloc::rc::Rc::new(Image::new(4, 2, vec![255u8; 32]).expect("icon")),
+        );
+        let layout = minidesignos::web::render_document_with_images(
+            "<html><head><style>body{margin:0}</style></head><body><img src=\"/a.png\" width=\"8\"></body></html>",
+            200,
+            100,
+            &map,
+            "http://example.test/index.html",
+        );
+        let b = layout
+            .boxes
+            .iter()
+            .find(|b| matches!(b.kind, PaintKind::Image { .. }))
+            .expect("decoded image box");
+        assert_eq!((b.rect.w, b.rect.h), (8, 4));
+        checks += 1;
+    }
+
     // 4. App view generation for every built-in application.
     let info = SystemInfo::default();
     let theme = Theme::default();

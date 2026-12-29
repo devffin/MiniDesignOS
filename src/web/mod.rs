@@ -14,17 +14,45 @@ pub mod paint;
 pub mod style;
 
 pub use dom::{DomHandle, DomStore};
-pub use layout::{build_layout, Layout, LinkRegion, PaintBox, PaintKind};
+pub use layout::{
+    build_layout, build_layout_with_images, Layout, LinkRegion, PaintBox, PaintKind,
+};
 pub use paint::{element_at, link_at, link_node_at, paint};
 
 use alloc::string::String;
+use crate::image::ImageMap;
 
 /// Parse HTML, compute styles for the given viewport and lay the page out.
 pub fn render_document(html: &str, viewport_w: i32, viewport_h: i32) -> Layout {
+    render_document_inner(html, viewport_w, viewport_h, None, "")
+}
+
+/// Like [`render_document`], resolving `<img src>` against `base_url` and
+/// painting decoded images from `images` instead of placeholders.
+pub fn render_document_with_images(
+    html: &str,
+    viewport_w: i32,
+    viewport_h: i32,
+    images: &ImageMap,
+    base_url: &str,
+) -> Layout {
+    render_document_inner(html, viewport_w, viewport_h, Some(images), base_url)
+}
+
+fn render_document_inner(
+    html: &str,
+    viewport_w: i32,
+    viewport_h: i32,
+    images: Option<&ImageMap>,
+    base_url: &str,
+) -> Layout {
     let dom = dom::parse_html(html);
     let title = dom.title.clone();
     let styled = cascade::style_document(dom, viewport_w, viewport_h);
-    let mut layout = build_layout(&styled);
+    let mut layout = match images {
+        Some(map) => build_layout_with_images(&styled, map, base_url),
+        None => build_layout(&styled),
+    };
     if layout.title.is_empty() {
         layout.title = title;
     }
@@ -33,9 +61,33 @@ pub fn render_document(html: &str, viewport_w: i32, viewport_h: i32) -> Layout {
 
 /// Lay out an already-parsed (and possibly script-mutated) DOM.
 pub fn render_dom(dom: &dom::Dom, viewport_w: i32, viewport_h: i32) -> Layout {
+    render_dom_inner(dom, viewport_w, viewport_h, None, "")
+}
+
+/// Like [`render_dom`], using decoded images keyed against `base_url`.
+pub fn render_dom_with_images(
+    dom: &dom::Dom,
+    viewport_w: i32,
+    viewport_h: i32,
+    images: &ImageMap,
+    base_url: &str,
+) -> Layout {
+    render_dom_inner(dom, viewport_w, viewport_h, Some(images), base_url)
+}
+
+fn render_dom_inner(
+    dom: &dom::Dom,
+    viewport_w: i32,
+    viewport_h: i32,
+    images: Option<&ImageMap>,
+    base_url: &str,
+) -> Layout {
     let title = dom.title.clone();
     let styled = cascade::style_document_ref(dom, viewport_w, viewport_h);
-    let mut layout = build_layout(&styled);
+    let mut layout = match images {
+        Some(map) => build_layout_with_images(&styled, map, base_url),
+        None => build_layout(&styled),
+    };
     if layout.title.is_empty() {
         layout.title = title;
     }

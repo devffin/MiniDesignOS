@@ -118,7 +118,7 @@ impl TerminalApp {
                     mac_s,
                     time_line,
                     ntp_state,
-                    ctx.net.http.state.label(),
+                    ctx.net.display_http().state.label(),
                     ctx.net.rx_frames,
                     ctx.net.tx_frames
                 ));

@@ -1,6 +1,6 @@
 //! In-kernel sanity checks executed on every boot (also asserted by CI).
 
-use crate::arch::port::log;
+use crate::arch::port::log_info;
 use minidesignos::apps::calculator::{eval_expr, format_fixed, CalculatorApp};
 use minidesignos::apps::{AppKind, AppState};
 use minidesignos::gfx::canvas::{Canvas, Rect};
@@ -8,6 +8,8 @@ use minidesignos::gfx::color::Rgb;
 use minidesignos::gfx::font::FontId;
 use minidesignos::gfx::theme::{Theme, ThemeMode};
 use minidesignos::input::{DecoderState, KeyEvent, KeyCode, Layout, MouseDecoder};
+use minidesignos::logging::{format_timestamp, parse_log_level, vector_name, Level};
+use minidesignos::util::TextBuf;
 use minidesignos::wm::{Desktop, SystemInfo};
 use alloc::vec;
 
@@ -103,6 +105,13 @@ pub fn run() -> usize {
     }
     checks += 1;
 
-    log("MINIDESIGNOS_SELFTEST_OK");
+    // 8. Serial log helpers: timestamps, levels and exception names.
+    let mut ts = TextBuf::<24>::new();
+    assert_eq!(format_timestamp(12345, 100, &mut ts), "  123.450");
+    assert_eq!(parse_log_level("selftest loglevel=debug"), Some(Level::Debug));
+    assert_eq!(vector_name(14), Some("#PF page fault"));
+    checks += 1;
+
+    log_info("test", "MINIDESIGNOS_SELFTEST_OK");
     checks
 }

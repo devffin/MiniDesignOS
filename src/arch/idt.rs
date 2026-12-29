@@ -4,9 +4,11 @@ use super::cpu;
 use super::keyboard;
 use super::mouse;
 use super::pic;
-use super::port::{inb, log};
+use super::port::{inb, log_error};
 use core::arch::{asm, global_asm};
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
+use minidesignos::util::TextBuf;
 
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -151,7 +153,22 @@ extern "C" fn isr_handler(frame: &InterruptFrame) {
             pic::eoi(vec);
         }
         _ => {
-            log("Exception or unexpected interrupt");
+            let name = minidesignos::logging::vector_name(vec).unwrap_or("unexpected interrupt");
+            let mut buf = TextBuf::<256>::new();
+            let _ = write!(
+                buf,
+                "vector={} ({}) error=0x{:x} rip=0x{:016x} cs=0x{:x} rflags=0x{:x}",
+                vec, name, frame.error_code, frame.rip, frame.cs, frame.rflags
+            );
+            if vec == 14 {
+                let cr2: u64;
+                unsafe {
+                    asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+                }
+                let _ = write!(buf, " cr2=0x{:016x}", cr2);
+            }
+            log_error("cpu", buf.as_str());
+            log_error("cpu", "MINIDESIGNOS_EXCEPTION");
             cpu::cli();
             loop {
                 cpu::hlt();

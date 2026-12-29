@@ -5,12 +5,14 @@
 //! then a triple-fault fallback. No firmware calls or AML parsing needed.
 
 use super::cpu;
-use super::port::{inb, outb, outw};
+use super::port::{inb, outb, outw, serial_flush};
 
 /// Power the machine off. Returns `!`; if the firmware ignores the ACPI S5
 /// request the CPU is parked with interrupts disabled (leaving the final
 /// shutdown frame visible on screen).
 pub fn shutdown() -> ! {
+    cpu::cli();
+    serial_flush();
     unsafe {
         // ACPI S5 (soft off): QEMU q35 (ICH9 PM1a_CNT), Bochs/PIIX4 and VirtualBox.
         outw(0x604, 0x2000);
@@ -24,6 +26,8 @@ pub fn shutdown() -> ! {
 
 /// Reset the machine.
 pub fn reboot() -> ! {
+    cpu::cli();
+    serial_flush();
     // 1. PS/2 controller pulse reset (8042), standard since the AT.
     unsafe {
         for _ in 0..100_000 {

@@ -15,6 +15,7 @@ pub enum HttpState {
     Idle,
     Resolving,
     Connecting,
+    Securing,
     Receiving,
     Done,
     Failed,
@@ -26,6 +27,7 @@ impl HttpState {
             Self::Idle => "Prêt",
             Self::Resolving => "Résolution DNS…",
             Self::Connecting => "Connexion…",
+            Self::Securing => "Négociation TLS…",
             Self::Receiving => "Lecture de la réponse…",
             Self::Done => "Page chargée",
             Self::Failed => "Échec",
@@ -67,6 +69,10 @@ pub struct HttpSession {
     pub host: String,
     pub port: u16,
     pub path: String,
+    /// Whether the current request uses HTTPS (TLS).
+    pub tls: bool,
+    /// Trust anchor / certificate summary shown once TLS is established.
+    pub tls_summary: Option<String>,
     pub resolved_ip: Option<Ipv4Addr>,
     pub status_code: Option<u16>,
     pub content_type: String,
@@ -99,6 +105,8 @@ impl HttpSession {
             host: String::new(),
             port: 80,
             path: String::new(),
+            tls: false,
+            tls_summary: None,
             resolved_ip: None,
             status_code: None,
             content_type: String::new(),
@@ -128,10 +136,15 @@ impl HttpSession {
         self.error = None;
         self.received = 0;
         self.resolved_ip = None;
+        self.tls = false;
+        self.tls_summary = None;
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(self.state, HttpState::Resolving | HttpState::Connecting | HttpState::Receiving)
+        matches!(
+            self.state,
+            HttpState::Resolving | HttpState::Connecting | HttpState::Securing | HttpState::Receiving
+        )
     }
 }
 
@@ -139,7 +152,6 @@ impl HttpSession {
 pub enum UrlError {
     Empty,
     TooLong,
-    HttpsUnsupported,
     UnsupportedScheme,
     Invalid,
 }
@@ -149,8 +161,7 @@ impl UrlError {
         match self {
             Self::Empty => "Adresse vide",
             Self::TooLong => "Adresse trop longue",
-            Self::HttpsUnsupported => "HTTPS n’est pas pris en charge — utilisez http://",
-            Self::UnsupportedScheme => "Seul HTTP est pris en charge",
+            Self::UnsupportedScheme => "Seuls HTTP et HTTPS sont pris en charge",
             Self::Invalid => "Adresse invalide",
         }
     }
@@ -161,12 +172,22 @@ pub struct ParsedUrl {
     pub host: String,
     pub port: u16,
     pub path: String,
+    pub tls: bool,
     pub ipv4: Option<Ipv4Addr>,
 }
 
 impl ParsedUrl {
+    pub fn scheme(&self) -> &'static str {
+        if self.tls {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     pub fn authority(&self) -> String {
-        if self.port == 80 {
+        let default_port = if self.tls { 443 } else { 80 };
+        if self.port == default_port {
             self.host.clone()
         } else {
             alloc::format!("{}:{}", self.host, self.port)
@@ -174,7 +195,7 @@ impl ParsedUrl {
     }
 
     pub fn full_url(&self) -> String {
-        alloc::format!("http://{}{}", self.authority(), self.path)
+        alloc::format!("{}://{}{}", self.scheme(), self.authority(), self.path)
     }
 }
 
@@ -202,31 +223,28 @@ pub fn parse_ipv4(host: &str) -> Option<Ipv4Addr> {
     }
 }
 
-/// Accepts both `http://host/path` and bare `host[:port]/path` (prefixed
-/// with `http://`). HTTPS is rejected with a specific explanation.
+/// Accepts `http://` and `https://` URLs as well as bare `host[:port]/path`
+/// (prefixed with `http://`). HTTPS uses port 443 by default.
 pub fn parse_url(input: &str) -> Result<ParsedUrl, UrlError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(UrlError::Empty);
     }
-    if trimmed.len() + 7 > MAX_URL_LEN {
+    if trimmed.len() + 8 > MAX_URL_LEN {
         return Err(UrlError::TooLong);
     }
     if trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
         return Err(UrlError::Invalid);
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return Err(UrlError::HttpsUnsupported);
-    }
-    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else if let Some(r) = trimmed.strip_prefix("HTTP://") {
-        r
+    let (rest, tls, default_port) = if lower.starts_with("https://") {
+        (&trimmed[8..], true, 443u16)
+    } else if lower.starts_with("http://") {
+        (&trimmed[7..], false, 80u16)
     } else if trimmed.contains("://") {
         return Err(UrlError::UnsupportedScheme);
     } else {
-        trimmed
+        (trimmed, false, 80u16)
     };
 
     // Drop any fragment.
@@ -257,7 +275,7 @@ pub fn parse_url(input: &str) -> Result<ParsedUrl, UrlError> {
             }
             (h, port)
         }
-        None => (authority, 80u16),
+        None => (authority, default_port),
     };
     if host_raw.is_empty() || host_raw.starts_with('.') || host_raw.ends_with("..") {
         return Err(UrlError::Invalid);
@@ -284,36 +302,36 @@ pub fn parse_url(input: &str) -> Result<ParsedUrl, UrlError> {
         host,
         port,
         path,
+        tls,
         ipv4,
     })
 }
 
-/// Resolve an HTTP `Location` header against the current request URL.
-/// Returns the absolute HTTP URL, or a human message for HTTPS redirects.
+/// Resolve a `Location` header against the current request URL. Absolute
+/// URLs keep their own scheme; network-path and relative references inherit
+/// the current URL's scheme (HTTP or HTTPS).
 pub fn resolve_location(base: &ParsedUrl, location: &str) -> Result<String, String> {
     let loc = location.trim();
     if loc.is_empty() {
         return Err("Redirection sans adresse".to_string());
     }
     let lower = loc.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return Err("Redirection vers HTTPS non prise en charge".to_string());
-    }
-    if lower.starts_with("http://") {
+    if lower.starts_with("https://") || lower.starts_with("http://") {
         return Ok(loc.to_string());
     }
+    let scheme = base.scheme();
     if let Some(rest) = loc.strip_prefix("//") {
-        return Ok(alloc::format!("http://{}", rest));
+        return Ok(alloc::format!("{}://{}", scheme, rest));
     }
     if loc.starts_with('/') {
-        return Ok(alloc::format!("http://{}{}", base.authority(), loc));
+        return Ok(alloc::format!("{}://{}{}", scheme, base.authority(), loc));
     }
     // Relative path: replace the last segment of the current path.
     let directory = match base.path.rfind('/') {
         Some(i) => &base.path[..=i],
         None => "/",
     };
-    Ok(alloc::format!("http://{}{}{}", base.authority(), directory, loc))
+    Ok(alloc::format!("{}://{}{}{}", scheme, base.authority(), directory, loc))
 }
 
 /// Decode a byte buffer to a string: UTF-8 when valid, Latin-1 fallback for
@@ -784,6 +802,7 @@ mod tests {
         assert_eq!(p.host, "example.com");
         assert_eq!(p.port, 80);
         assert_eq!(p.path, "/");
+        assert!(!p.tls);
         assert_eq!(p.full_url(), "http://example.com/");
 
         let p = parse_url("http://10.0.2.2:8000/test/page.html?x=1#frag").unwrap();
@@ -792,7 +811,17 @@ mod tests {
         assert_eq!(p.path, "/test/page.html?x=1");
         assert_eq!(p.ipv4, Some(Ipv4Addr([10, 0, 2, 2])));
 
-        assert_eq!(parse_url("https://example.com"), Err(UrlError::HttpsUnsupported));
+        let p = parse_url("https://Example.com/page?x=1#top").unwrap();
+        assert_eq!(p.host, "example.com");
+        assert_eq!(p.port, 443);
+        assert_eq!(p.path, "/page?x=1");
+        assert!(p.tls);
+        assert_eq!(p.full_url(), "https://example.com/page?x=1");
+
+        let p = parse_url("HTTPS://example.com:8443/").unwrap();
+        assert_eq!(p.port, 8443);
+        assert_eq!(p.full_url(), "https://example.com:8443/");
+
         assert_eq!(parse_url("ftp://example.com"), Err(UrlError::UnsupportedScheme));
         assert_eq!(parse_url("   "), Err(UrlError::Empty));
         assert_eq!(parse_url("http://"), Err(UrlError::Invalid));
@@ -804,7 +833,13 @@ mod tests {
         let base = parse_url("http://example.com/docs/page.html").unwrap();
         assert_eq!(resolve_location(&base, "/next").unwrap(), "http://example.com/next");
         assert_eq!(resolve_location(&base, "other.html").unwrap(), "http://example.com/docs/other.html");
-        assert_eq!(resolve_location(&base, "https://x.fr/").unwrap_err(), "Redirection vers HTTPS non prise en charge");
+        assert_eq!(resolve_location(&base, "https://x.fr/").unwrap(), "https://x.fr/");
+        let secure = parse_url("https://example.com/docs/page.html").unwrap();
+        assert_eq!(resolve_location(&secure, "/next").unwrap(), "https://example.com/next");
+        assert_eq!(resolve_location(&secure, "//cdn.example.com/a").unwrap(), "https://cdn.example.com/a");
+        assert_eq!(resolve_location(&secure, "other.html").unwrap(), "https://example.com/docs/other.html");
+        let insecure = parse_url("http://example.com/a").unwrap();
+        assert_eq!(resolve_location(&insecure, "https://example.com/b").unwrap(), "https://example.com/b");
     }
 
     #[test]

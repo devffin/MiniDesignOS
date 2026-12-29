@@ -61,11 +61,54 @@ pub fn run() -> usize {
     );
     let parsed = parse_url("http://example.com/page?x=1").expect("url");
     assert_eq!((parsed.host.as_str(), parsed.port, parsed.path.as_str()), ("example.com", 80, "/page?x=1"));
-    assert!(parse_url("https://example.com").is_err());
+    assert!(!parsed.tls);
+    let secure = parse_url("https://example.com/page?x=1").expect("https url");
+    assert_eq!((secure.host.as_str(), secure.port, secure.path.as_str()), ("example.com", 443, "/page?x=1"));
+    assert!(secure.tls);
     let page = parse_html_document("<html><head><title>Test</title></head><body><h1>Titre</h1><p>Bonjour</p></body></html>");
     assert_eq!(page.title, "Test");
     assert!(page.blocks.len() >= 2);
     checks += 1;
+
+    // 3c. TLS building blocks: SHA-256, X25519, AES-128-GCM and root store.
+    {
+        use minidesignos::net::crypto::aes_gcm::Aes128Gcm;
+        use minidesignos::net::crypto::sha2::Sha256;
+        use minidesignos::net::crypto::x25519::x25519_public;
+        use minidesignos::net::tls::roots::root_count;
+
+        let digest = Sha256::digest(b"abc");
+        let expected = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        assert_eq!(digest, expected);
+
+        let scalar = [
+            0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2,
+            0x66, 0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5,
+            0x1d, 0xb9, 0x2c, 0x2a,
+        ];
+        let public = x25519_public(&scalar);
+        let expected_pub = [
+            0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54, 0x74, 0x8b, 0x7d, 0xdc, 0xb4, 0x3e,
+            0xf7, 0x5a, 0x0d, 0xbf, 0x3a, 0x0d, 0x26, 0x38, 0x1a, 0xf4, 0xeb, 0xa4, 0xa9, 0x8e,
+            0xaa, 0x9b, 0x4e, 0x6a,
+        ];
+        assert_eq!(public, expected_pub);
+
+        let cipher = Aes128Gcm::new(&[0x11; 16]);
+        let sealed = cipher.encrypt(&[0x22; 12], b"aad", b"selftest");
+        assert_eq!(
+            cipher.decrypt(&[0x22; 12], b"aad", &sealed).as_deref(),
+            Some(&b"selftest"[..])
+        );
+        assert!(cipher.decrypt(&[0x22; 12], b"aad", &sealed[..sealed.len() - 1]).is_none());
+
+        assert!(root_count() >= 80, "embedded root store is incomplete");
+        checks += 1;
+    }
 
     // 4. App view generation for every built-in application.
     let info = SystemInfo::default();

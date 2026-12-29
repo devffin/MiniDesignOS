@@ -68,6 +68,58 @@ pub fn format_uptime(ticks: u64, out: &mut TextBuf<32>) -> &str {
     out.as_str()
 }
 
+/// Convert a UTC civil date and time to Unix seconds (1970-01-01 00:00:00).
+/// Out-of-range fields return `None`.
+pub fn unix_time_from_utc(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<u64> {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+        || year < 1970
+    {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil algorithm (proleptic Gregorian).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month as i64 + 9) % 12; // March = 0
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86400 + hour as u64 * 3600 + minute as u64 * 60 + second as u64)
+}
+
+/// Convert Unix seconds to a UTC `(year, month, day, hour, minute, second)` tuple.
+pub fn utc_from_unix(unix: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (unix / 86400) as i64;
+    let secs = (unix % 86400) as u32;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    if m <= 2 {
+        y += 1;
+    }
+    (y, m, d, secs / 3600, (secs / 60) % 60, secs % 60)
+}
+
 /// Format a byte count with a binary unit (`KiB`, `MiB`, `GiB`).
 pub fn format_bytes(bytes: u64, out: &mut TextBuf<32>) -> &str {
     out.clear();

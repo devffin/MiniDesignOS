@@ -1,0 +1,8 @@
+# Binary fixtures/assets must never go through line-ending conversion.
+*.bin binary
+*.der binary
+*.chain binary
+*.ttf binary
+*.iso binary
+*.ppm binary
+*.png binary

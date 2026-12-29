@@ -28,7 +28,7 @@ use minidesignos::logging::{self, format_timestamp, Level};
 use minidesignos::net::http::HttpState;
 use minidesignos::net::{format_mac, NetPhase};
 use minidesignos::power::{render_sleep, PowerAction, PowerScreen};
-use minidesignos::util::{format_bytes, TextBuf};
+use minidesignos::util::{format_bytes, utc_from_unix, TextBuf};
 use minidesignos::wm::{Desktop, SystemInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,11 +267,37 @@ pub extern "C" fn kernel_main() -> ! {
                 format_args!("e1000 détectée mac={}", format_mac(dev.mac(), &mut mac_buf)),
             );
             desktop.net.attach(dev.mac(), start_tick);
+            desktop.net.mix_entropy(&dev.mac().0);
+            desktop.net.mix_entropy(&start_tick.to_le_bytes());
             log_info("net", "MINIDESIGNOS_NIC_OK");
         }
         None => {
             log_warn("net", "aucune carte réseau e1000 détectée");
             log_warn("net", "MINIDESIGNOS_NET_UNAVAILABLE");
+        }
+    }
+    // Hardware clock (UTC) for TLS certificate validity checks, plus boot
+    // timing entropy for the TLS client random / ephemeral X25519 key.
+    desktop.net.mix_entropy(&arch::rtc::entropy_sample(start_tick));
+    match arch::rtc::read_unix_time() {
+        Some(secs) => {
+            desktop.net.set_wall_clock(secs);
+            desktop.net.mix_entropy(&secs.to_le_bytes());
+            let (year, month, day, hour, minute, second) = utc_from_unix(secs);
+            log_fmt(
+                Level::Info,
+                "rtc",
+                format_args!(
+                    "horloge CMOS {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                    year, month, day, hour, minute, second
+                ),
+            );
+        }
+        None => {
+            log_warn(
+                "rtc",
+                "horloge CMOS illisible — HTTPS impossible (certificats non vérifiables)",
+            );
         }
     }
     let mut last_net_phase = desktop.net.status().phase;
@@ -319,6 +345,7 @@ pub extern "C" fn kernel_main() -> ! {
         // Pump the network stack every iteration, even under the boot screen,
         // so DHCP finishes in the background before the desktop appears.
         if let Some(dev) = nic.as_mut() {
+            desktop.net.mix_entropy(&arch::rtc::entropy_sample(ticks));
             desktop.net.poll(ticks, dev);
             for line in desktop.net.drain_logs() {
                 if line.error {
@@ -604,7 +631,11 @@ pub extern "C" fn kernel_main() -> ! {
         if selftest_mode && first_frame {
             let online = desktop.net.status().phase == NetPhase::Online;
             let no_nic = nic.is_none();
-            let deadline = ticks.saturating_sub(start_tick) >= 1000;
+            // TLS handshakes (RSA chain verification, X25519) can take a few
+            // seconds under TCG, and HTTP tests may redirect to HTTPS, so
+            // network tests get a longer grace period than plain selftests.
+            let grace_ticks = if nettest_url.is_some() { 3000 } else { 1000 };
+            let deadline = ticks.saturating_sub(start_tick) >= grace_ticks;
             let test_done = nettest_url.is_none() || nettest_logged;
             if (online && test_done) || no_nic || deadline {
                 if nic.is_some() && !online {

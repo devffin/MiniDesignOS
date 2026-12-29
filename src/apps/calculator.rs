@@ -453,6 +453,7 @@ mod tests {
         let mut theme = crate::gfx::theme::Theme::default();
         let mut layout = crate::input::Layout::Azerty;
         let mut focus = 0usize;
+        let mut net = crate::net::NetStack::new();
         let mut calc = CalculatorApp::new();
         let mut ctx = AppContext {
             theme: &mut theme,
@@ -460,6 +461,7 @@ mod tests {
             info: &info,
             ticks: 0,
             focus_index: &mut focus,
+            net: &mut net,
             log: |_| {},
         };
         let key = |key| KeyEvent { key, alt: false, ctrl: false, shift: false, altgr: false, pressed: true };

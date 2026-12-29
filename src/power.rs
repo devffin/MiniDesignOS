@@ -95,62 +95,63 @@ impl PowerScreen {
 
     fn render_transition(&self, canvas: &mut Canvas<'_>, ticks: u64, theme: &Theme, version: &str) {
         let (w, h) = canvas.size();
-        let cx = w as f32 / 2.0;
-        let cy = h as f32 / 2.0;
+        let w = w as i32;
+        let h = h as i32;
         let dark = theme.mode == ThemeMode::Dark;
         let restart = self.action == PowerAction::Restart;
+        let margin = if w < 760 { 32 } else { 64 };
 
-        let top = if dark { Rgb::hex(0x07070a) } else { Rgb::hex(0xf4f4f8) };
-        let bottom = if dark { Rgb::hex(0x111117) } else { Rgb::hex(0xe1e1e9) };
-        let track = if dark { Rgb::hex(0x2d2d35) } else { Rgb::hex(0xd0d0da) };
-        let text = theme.text;
-        let muted = theme.text_muted;
+        let bg = if dark { Rgb::hex(0x14120f) } else { Rgb::hex(0xece4d6) };
+        let text = if dark { Rgb::hex(0xf2ebdf) } else { Rgb::hex(0x1f1b16) };
+        let muted = if dark { Rgb::hex(0xa39887) } else { Rgb::hex(0x726758) };
+        let rule = if dark { Rgb::hex(0x3a342b) } else { Rgb::hex(0xcfc5b5) };
         let accent = theme.accent_color;
 
-        canvas.vertical_gradient(top, bottom);
-        let glow_col = accent.mix(top, if dark { 58 } else { 74 });
-        canvas.radial_glow(cx, cy - 58.0, 230.0, glow_col, if dark { 46 } else { 32 });
+        canvas.fill_rect(0, 0, w, h, bg);
 
-        // Emblem eases in during the first quarter of the transition.
+        // Masthead, identical to the boot screen for continuity.
+        canvas.draw_logo((margin + 12) as f32, 45.0, 24.0, accent, theme.accent_text);
+        canvas.draw_text("MiniDesignOS", margin + 32, 50, FontId::Body, text);
+        canvas.draw_text_right("Session en cours", w - margin, 50, FontId::Tiny, muted);
+        canvas.fill_rect_alpha(margin, 78, w - 2 * margin, 1, rule, 255);
+
         let p = self.progress(ticks);
-        let scale = 0.94 + 0.06 * (p.min(64) as f32 / 64.0);
-        canvas.draw_logo(cx, cy - 92.0, 82.0 * scale, accent, theme.accent_text);
 
-        canvas.draw_text_centered("MiniDesignOS", cx as i32, (cy - 4.0) as i32, FontId::Hero, text);
-
+        // Main statement, anchored left in the lower half.
+        let base_y = h - 104;
         let heading = if restart { "Redémarrage en cours…" } else { "Extinction en cours…" };
-        canvas.draw_text_centered(heading, cx as i32, (cy + 34.0) as i32, FontId::Title, text);
-
+        canvas.draw_text(heading, margin, base_y - 68, FontId::Title, text);
         let subtitle = if restart {
             "Fermeture de la session et préparation du redémarrage"
         } else {
             "Fermeture de la session et arrêt du système"
         };
-        canvas.draw_text_centered(subtitle, cx as i32, (cy + 62.0) as i32, FontId::Body, muted);
+        canvas.draw_text(subtitle, margin, base_y - 40, FontId::Body, muted);
 
-        // Hairline progress bar.
-        let bar_w = 300;
-        let bx = cx as i32 - bar_w / 2;
-        let by = (cy + 88.0) as i32;
-        canvas.fill_rounded_rect(bx, by, bar_w, 4, 2, track);
-        let filled = ((bar_w as u16 * p as u16) / 255).max(4) as i32;
-        canvas.fill_rounded_rect(bx, by, filled, 4, 2, accent);
-
-        canvas.draw_text_centered(self.step_label(ticks), cx as i32, (cy + 124.0) as i32, FontId::Small, muted);
+        // Step + percentage, then the hairline progress rule.
+        canvas.draw_text(self.step_label(ticks), margin, base_y - 2, FontId::Body, text);
+        let pct = alloc::format!("{} %", (p as u32 * 100) / 255);
+        canvas.draw_text_right(&pct, w - margin, base_y - 2, FontId::Small, muted);
+        let bar_y = base_y + 22;
+        let bar_w = w - 2 * margin;
+        canvas.fill_rect_alpha(margin, bar_y, bar_w, 1, rule, 255);
+        let filled = ((bar_w as u32 * p as u32) / 255).max(2) as i32;
+        canvas.fill_rect_alpha(margin, bar_y - 1, filled, 3, accent, 255);
 
         let footer = alloc::format!("Version {}  ·  {}", version, self.action.label());
-        canvas.draw_text_centered(&footer, cx as i32, h - 30, FontId::Tiny, muted);
+        canvas.draw_text(&footer, margin, h - 48, FontId::Tiny, muted);
     }
 }
 
-/// Dimmed sleep screen with a slow breathing accent dot; any key press or
-/// mouse click brings the desktop back.
+/// Quiet sleep screen: flat warm black with a slow breathing accent dot and a
+/// left-anchored prompt. Any key press or mouse click wakes the desktop.
 pub fn render_sleep(canvas: &mut Canvas<'_>, ticks: u64, theme: &Theme, version: &str) {
     let (w, h) = canvas.size();
-    let cx = w as f32 / 2.0;
-    let cy = h as f32 / 2.0;
-
-    canvas.vertical_gradient(Rgb::hex(0x020204), Rgb::hex(0x08080c));
+    let w = w as i32;
+    let h = h as i32;
+    let margin = if w < 760 { 32 } else { 64 };
+    let bg = Rgb::hex(0x0e0d0b);
+    canvas.fill_rect(0, 0, w, h, bg);
 
     // Triangle wave (0..120..0 over 240 ticks) drives a calm pulse.
     let phase = (ticks % 240) as i32;
@@ -158,28 +159,28 @@ pub fn render_sleep(canvas: &mut Canvas<'_>, ticks: u64, theme: &Theme, version:
     let pulse = (tri * 255 / 120) as u8;
 
     let accent = theme.accent_color;
-    let halo_col = accent.mix(Rgb::hex(0x020204), 40);
-    canvas.radial_glow(cx, cy - 58.0, 190.0, halo_col, 8 + pulse / 12);
+    let dim_fg = Rgb::hex(0xe8e2d8).mix(bg, 40);
+    let muted = Rgb::hex(0x9b9285);
 
-    let dim_accent = accent.mix(Rgb::hex(0x020204), 150);
-    let dim_fg = Rgb::hex(0x8a8a94).mix(Rgb::hex(0x020204), 60);
-    canvas.draw_logo(cx, cy - 72.0, 66.0, dim_accent, dim_fg);
+    let dot_r = 3.0 + (pulse as f32 / 255.0) * 2.2;
+    let dot_alpha = 90 + (pulse as u16 * 150 / 255) as u8;
+    canvas.draw_logo((margin + 12) as f32, 45.0, 24.0, accent, Rgb::hex(0x1a130e));
+    canvas.draw_text("MiniDesignOS", margin + 32, 50, FontId::Body, dim_fg);
+    canvas.fill_rect_alpha(margin, 78, w - 2 * margin, 1, Rgb::hex(0x2f2b24), 255);
 
-    let dot_r = 2.6 + (pulse as f32 / 255.0) * 1.2;
-    let dot_alpha = 70 + (pulse as u16 * 150 / 255) as u8;
-    canvas.fill_circle_alpha(cx, cy - 8.0, dot_r, accent, dot_alpha);
-
-    canvas.draw_text_centered("Veille", cx as i32, (cy + 32.0) as i32, FontId::Title, Rgb::hex(0xe8e8ee));
-    canvas.draw_text_centered(
+    let base_y = h - 104;
+    canvas.fill_circle_alpha((margin + 5) as f32, (base_y - 8) as f32, dot_r, accent, dot_alpha);
+    canvas.draw_text("Veille", margin + 24, base_y - 2, FontId::Title, dim_fg);
+    canvas.draw_text(
         "Appuyez sur une touche ou cliquez pour reprendre",
-        cx as i32,
-        (cy + 62.0) as i32,
+        margin,
+        base_y + 26,
         FontId::Body,
-        Rgb::hex(0x8f8f99),
+        muted,
     );
 
     let footer = alloc::format!("MiniDesignOS {}  ·  Veille", version);
-    canvas.draw_text_centered(&footer, cx as i32, h - 30, FontId::Tiny, Rgb::hex(0x5c5c66));
+    canvas.draw_text(&footer, margin, h - 48, FontId::Tiny, muted);
 }
 
 #[cfg(test)]
@@ -216,7 +217,7 @@ mod tests {
             for theme in [Theme::default(), Theme::new(ThemeMode::Light, Accent::Blue)] {
                 let mut buf = vec![0u32; 320 * 200];
                 let mut c = Canvas::new(&mut buf, 320, 200, 320, 16, 8, 0);
-                PowerScreen::new(action, 0).render(&mut c, 100, &theme, "0.3.0.1");
+                PowerScreen::new(action, 0).render(&mut c, 100, &theme, "0.4.0.0");
                 assert!(buf.iter().any(|&p| p != 0), "{action:?} rendered a blank frame");
             }
         }
@@ -227,8 +228,8 @@ mod tests {
         let mut a = vec![0u32; 160 * 120];
         let mut b = vec![0u32; 160 * 120];
         let theme = Theme::default();
-        render_sleep(&mut Canvas::new(&mut a, 160, 120, 160, 16, 8, 0), 0, &theme, "0.3.0.1");
-        render_sleep(&mut Canvas::new(&mut b, 160, 120, 160, 16, 8, 0), 120, &theme, "0.3.0.1");
+        render_sleep(&mut Canvas::new(&mut a, 160, 120, 160, 16, 8, 0), 0, &theme, "0.4.0.0");
+        render_sleep(&mut Canvas::new(&mut b, 160, 120, 160, 16, 8, 0), 120, &theme, "0.4.0.0");
         assert_ne!(a, b, "breathing dot should change between pulse extremes");
     }
 }

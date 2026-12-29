@@ -11,6 +11,7 @@ mod mm;
 mod selftest;
 
 use arch::cpu;
+use arch::e1000;
 use arch::idt;
 use arch::keyboard;
 use arch::mouse;
@@ -24,6 +25,8 @@ use minidesignos::gfx::canvas::Canvas;
 use minidesignos::gfx::theme::{Accent, Theme, ThemeMode};
 use minidesignos::input::{DecoderState, Layout, MouseDecoder};
 use minidesignos::logging::{self, format_timestamp, Level};
+use minidesignos::net::http::HttpState;
+use minidesignos::net::{format_mac, NetPhase};
 use minidesignos::power::{render_sleep, PowerAction, PowerScreen};
 use minidesignos::util::{format_bytes, TextBuf};
 use minidesignos::wm::{Desktop, SystemInfo};
@@ -79,7 +82,10 @@ fn parse_layout(cmd: &str) -> Layout {
 fn parse_theme(cmd: &str) -> Theme {
     for token in cmd.split_whitespace() {
         if token.eq_ignore_ascii_case("theme=light") {
-            return Theme::new(ThemeMode::Light, Accent::Blue);
+            return Theme::new(ThemeMode::Light, Accent::Coral);
+        }
+        if token.eq_ignore_ascii_case("theme=dark") {
+            return Theme::new(ThemeMode::Dark, Accent::Coral);
         }
     }
     Theme::default()
@@ -248,6 +254,37 @@ pub extern "C" fn kernel_main() -> ! {
 
     let start_tick = arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
     info.boot_ticks = start_tick;
+
+    // Bring up the Intel e1000 NIC (if present) and attach it to the portable
+    // stack owned by the desktop. Frames are pumped by polling in the main loop.
+    let mut nic = e1000::probe_and_init();
+    match nic.as_ref() {
+        Some(dev) => {
+            let mut mac_buf = TextBuf::<24>::new();
+            log_fmt(
+                Level::Info,
+                "net",
+                format_args!("e1000 détectée mac={}", format_mac(dev.mac(), &mut mac_buf)),
+            );
+            desktop.net.attach(dev.mac(), start_tick);
+            log_info("net", "MINIDESIGNOS_NIC_OK");
+        }
+        None => {
+            log_warn("net", "aucune carte réseau e1000 détectée");
+            log_warn("net", "MINIDESIGNOS_NET_UNAVAILABLE");
+        }
+    }
+    let mut last_net_phase = desktop.net.status().phase;
+    let mut net_ok_logged = false;
+    let mut last_rx = 0u64;
+    let mut last_tx = 0u64;
+    // Optional deterministic HTTP check: `nettest=http://host:port/path`.
+    let nettest_url: Option<&str> = cmdline
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("nettest="));
+    let mut nettest_started = false;
+    let mut nettest_logged = false;
+
     let boot = BootScreen::new(start_tick, selftest_mode);
 
     let mut decoder = DecoderState::default();
@@ -278,6 +315,99 @@ pub extern "C" fn kernel_main() -> ! {
     loop {
         let ticks = arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
         let booting = !boot.finished(ticks);
+
+        // Pump the network stack every iteration, even under the boot screen,
+        // so DHCP finishes in the background before the desktop appears.
+        if let Some(dev) = nic.as_mut() {
+            desktop.net.poll(ticks, dev);
+            for line in desktop.net.drain_logs() {
+                if line.error {
+                    log_warn("net", &line.text);
+                } else {
+                    log_info("net", &line.text);
+                }
+            }
+            let phase = desktop.net.status().phase;
+            if phase != last_net_phase {
+                match phase {
+                    NetPhase::Online => {
+                        let status = desktop.net.status();
+                        let mut ip_buf = TextBuf::<20>::new();
+                        let mut gw_buf = TextBuf::<20>::new();
+                        let mut dns_buf = TextBuf::<20>::new();
+                        log_fmt(
+                            Level::Info,
+                            "net",
+                            format_args!(
+                                "réseau en ligne ip={} passerelle={} dns={}",
+                                status.ip.format(&mut ip_buf),
+                                status.gateway.format(&mut gw_buf),
+                                status.dns.format(&mut dns_buf)
+                            ),
+                        );
+                        if !net_ok_logged {
+                            log_info("net", "MINIDESIGNOS_NET_OK");
+                            net_ok_logged = true;
+                        }
+                    }
+                    NetPhase::Dhcp => log_info("net", "DHCP : négociation en cours"),
+                    NetPhase::Failed => log_warn("net", "MINIDESIGNOS_NET_FAILED"),
+                    NetPhase::Offline => {}
+                }
+                last_net_phase = phase;
+                dirty = true;
+            }
+            if desktop.net.rx_frames != last_rx || desktop.net.tx_frames != last_tx {
+                last_rx = desktop.net.rx_frames;
+                last_tx = desktop.net.tx_frames;
+                dirty = true;
+            }
+            if let Some(url) = nettest_url {
+                if !nettest_started && desktop.net.status().phase == NetPhase::Online {
+                    desktop.net.request(url, ticks);
+                    nettest_started = true;
+                    dirty = true;
+                    log_fmt(Level::Info, "test", format_args!("HTTP test GET {}", url));
+                }
+                if nettest_started && !nettest_logged {
+                    match desktop.net.http.state {
+                        HttpState::Done => {
+                            let blocks = desktop.net.http.page.as_ref().map_or(0, |p| p.blocks.len());
+                            let title = desktop
+                                .net
+                                .http
+                                .page
+                                .as_ref()
+                                .map(|p| p.title.clone())
+                                .unwrap_or_default();
+                            log_fmt(
+                                Level::Info,
+                                "test",
+                                format_args!(
+                                    "page reçue status={} octets={} blocs={} titre=\"{}\"",
+                                    desktop.net.http.status_code.unwrap_or(0),
+                                    desktop.net.http.received,
+                                    blocks,
+                                    title
+                                ),
+                            );
+                            log_info("test", "MINIDESIGNOS_HTTP_OK");
+                            nettest_logged = true;
+                            dirty = true;
+                        }
+                        HttpState::Failed => {
+                            log_error("test", "MINIDESIGNOS_HTTP_FAILED");
+                            if let Some(err) = desktop.net.http.error.as_deref() {
+                                log_error("test", err);
+                            }
+                            nettest_logged = true;
+                            dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         // Input is ignored while the boot screen is visible and while a
         // shutdown/restart transition is playing.
@@ -425,12 +555,6 @@ pub extern "C" fn kernel_main() -> ! {
                 if !first_frame {
                     log_info("gfx", "MINIDESIGNOS_FRAME_OK");
                     first_frame = true;
-                    if selftest_mode {
-                        // Self-test proves boot + heap + render path works.
-                        log_info("boot", "MINIDESIGNOS_READY");
-                        log_info("test", "MINIDESIGNOS_SELFTEST_DONE");
-                        qemu_exit(0);
-                    }
                 }
             } else {
                 match mode {
@@ -471,6 +595,34 @@ pub extern "C" fn kernel_main() -> ! {
                         }
                     }
                 }
+            }
+        }
+
+        // Self-test exits once the boot frame is drawn and the network either
+        // comes online, is absent, or has had a short grace period to finish
+        // DHCP (QEMU user networking normally answers within a few ticks).
+        if selftest_mode && first_frame {
+            let online = desktop.net.status().phase == NetPhase::Online;
+            let no_nic = nic.is_none();
+            let deadline = ticks.saturating_sub(start_tick) >= 1000;
+            let test_done = nettest_url.is_none() || nettest_logged;
+            if (online && test_done) || no_nic || deadline {
+                if nic.is_some() && !online {
+                    log_warn("net", "MINIDESIGNOS_NET_TIMEOUT");
+                }
+                if nettest_url.is_some() && !nettest_logged {
+                    if nettest_started {
+                        log_warn("test", "MINIDESIGNOS_HTTP_TIMEOUT");
+                    } else {
+                        log_warn("test", "MINIDESIGNOS_HTTP_FAILED");
+                    }
+                }
+                if !selftest_sent {
+                    log_info("boot", "MINIDESIGNOS_READY");
+                    selftest_sent = true;
+                }
+                log_info("test", "MINIDESIGNOS_SELFTEST_DONE");
+                qemu_exit(0);
             }
         }
 

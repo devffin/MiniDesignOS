@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Atelier &amp; Lecture — Page de test</title>
+<style>body { color: #333; font-family: sans-serif; }</style>
+<script>console.log('ce script doit être ignoré');</script>
+</head>
+<body>
+<h1>MiniDesignOS lit le Web</h1>
+<p>Cette page est servie par un petit serveur HTTP local sur l'hôte. Le noyau Rust l'a téléchargée avec sa propre pile TCP/IP : découverte DHCP, résolution ARP, connexion TCP, requête HTTP/1.0 et lecture du HTML.</p>
+<h2>Ce qui fonctionne</h2>
+<ul>
+<li>Adressage IPv4 et ARP</li>
+<li>Client DHCP et DNS</li>
+<li>TCP minimal avec retransmission</li>
+<li>Lecture HTML : titres, paragraphes, listes</li>
+</ul>
+<blockquote>Un navigateur sobre, sans JavaScript ni HTTPS, qui privilégie le texte.</blockquote>
+<p>Les entités HTML comme &eacute;, &agrave;, &ccedil; et &laquo; guillemets &raquo; sont décodées correctement. Les scripts et les styles sont supprimés avant l'affichage.</p>
+<pre>GET / HTTP/1.0
+Host: exemple.local</pre>
+<p>Fin de la page de test.</p>
+</body>
+</html>

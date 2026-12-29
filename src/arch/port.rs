@@ -25,6 +25,18 @@ pub unsafe fn outw(port: u16, value: u16) {
     asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
 }
 
+#[inline]
+pub unsafe fn inl(port: u16) -> u32 {
+    let val: u32;
+    asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags));
+    val
+}
+
+#[inline]
+pub unsafe fn outl(port: u16, value: u32) {
+    asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
+}
+
 const COM1: u16 = 0x3f8;
 const LOG_PREFIX: &str = "[MiniDesignOS] ";
 

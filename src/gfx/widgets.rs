@@ -2,9 +2,10 @@
 
 use super::canvas::{Canvas, Rect};
 use super::color::Rgb;
-use super::font::FontId;
+use super::font::{self, FontId};
 use super::theme::Theme;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 pub type WidgetId = u16;
 
@@ -51,6 +52,21 @@ pub enum Widget {
     Logo {
         rect: Rect,
     },
+    /// Word-wrapped multi-line text clipped to `clip` (used by the reader).
+    Wrapped {
+        text: String,
+        rect: Rect,
+        font: FontId,
+        muted: bool,
+        line_height: i32,
+        clip: Rect,
+    },
+    /// Single-line text drawn in the accent colour (statuses, errors).
+    Accent {
+        text: String,
+        rect: Rect,
+        font: FontId,
+    },
 }
 
 impl Widget {
@@ -74,7 +90,9 @@ impl Widget {
             | Widget::Field { rect, .. }
             | Widget::Row { rect, .. }
             | Widget::Progress { rect, .. }
-            | Widget::Logo { rect } => *rect,
+            | Widget::Logo { rect }
+            | Widget::Wrapped { rect, .. }
+            | Widget::Accent { rect, .. } => *rect,
         }
     }
 }
@@ -99,10 +117,10 @@ pub fn render(canvas: &mut Canvas<'_>, theme: &Theme, widget: &Widget, focused: 
             canvas.draw_text_right(value, rect.right(), baseline(*rect, FontId::Body), FontId::Body, theme.text);
         }
         Widget::Progress { rect, fraction } => {
-            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, rect.h / 2, theme.button);
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 1, theme.button);
             let fill = ((rect.w as f32) * fraction.clamp(0.0, 1.0)) as i32;
             if fill > 0 {
-                canvas.fill_rounded_rect(rect.x, rect.y, fill.max(rect.h), rect.h, rect.h / 2, theme.accent_color);
+                canvas.fill_rounded_rect(rect.x, rect.y, fill.max(2), rect.h, 1, theme.accent_color);
             }
         }
         Widget::Button { rect, label, style, .. } => {
@@ -110,26 +128,24 @@ pub fn render(canvas: &mut Canvas<'_>, theme: &Theme, widget: &Widget, focused: 
                 ButtonStyle::Primary => (theme.accent_color, theme.accent_text, None),
                 ButtonStyle::Secondary => (theme.button, theme.text, Some(theme.border)),
                 ButtonStyle::Toggle(true) => (theme.accent_color, theme.accent_text, None),
-                ButtonStyle::Toggle(false) => (theme.button, theme.text_muted, Some(theme.border)),
-                ButtonStyle::Swatch(color) => (*color, theme.accent_text, None),
+                ButtonStyle::Toggle(false) => (theme.surface_alt, theme.text_muted, Some(theme.separator)),
+                ButtonStyle::Swatch(color) => (*color, theme.accent_text, Some(theme.border)),
             };
-            let radius = 8;
+            let radius = 3;
             canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, fill);
             if let Some(b) = border {
                 canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, 1.0, b);
             }
             if !matches!(style, ButtonStyle::Swatch(_)) {
                 canvas.draw_text_centered(label, rect.center_x(), baseline(*rect, FontId::Body), FontId::Body, text_color);
-            } else if focused {
-                canvas.fill_circle(rect.center_x() as f32, rect.center_y() as f32, 3.5, Rgb::hex(0xffffff));
             }
             if focused {
-                canvas.stroke_rounded_rect(rect.x - 2, rect.y - 2, rect.w + 4, rect.h + 4, radius + 2, 2.0, theme.accent_color);
+                canvas.stroke_rounded_rect(rect.x - 2, rect.y - 2, rect.w + 4, rect.h + 4, radius + 1, 1.5, theme.text);
             }
         }
         Widget::Field { rect, text, placeholder, .. } => {
-            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8, theme.surface_alt);
-            canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8, 1.0, theme.border);
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 3, theme.surface_alt);
+            canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 3, 1.0, theme.border);
             let base = baseline(*rect, FontId::Body);
             // Save/restore the ambient (window) clip instead of resetting it.
             let previous_clip = canvas.clip;
@@ -143,7 +159,7 @@ pub fn render(canvas: &mut Canvas<'_>, theme: &Theme, widget: &Widget, focused: 
             }
             canvas.clip = previous_clip;
             if focused {
-                canvas.stroke_rounded_rect(rect.x - 2, rect.y - 2, rect.w + 4, rect.h + 4, 10, 2.0, theme.accent_color);
+                canvas.stroke_rounded_rect(rect.x - 2, rect.y - 2, rect.w + 4, rect.h + 4, 4, 1.5, theme.accent_color);
             }
         }
         Widget::Logo { rect } => {
@@ -156,7 +172,80 @@ pub fn render(canvas: &mut Canvas<'_>, theme: &Theme, widget: &Widget, focused: 
                 theme.accent_text,
             );
         }
+        Widget::Wrapped { text, rect, font, muted, line_height, clip } => {
+            let color = if *muted { theme.text_muted } else { theme.text };
+            let saved_clip = canvas.clip;
+            canvas.clip = saved_clip.intersect(*clip);
+            for (i, line) in wrapped_lines(text, *font, rect.w).iter().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let line_y = rect.y + i as i32 * *line_height;
+                let base = line_y + font.baseline_offset(*line_height);
+                canvas.draw_text(line, rect.x, base, *font, color);
+            }
+            canvas.clip = saved_clip;
+        }
+        Widget::Accent { text, rect, font } => {
+            canvas.draw_text(text, rect.x, baseline(*rect, *font), *font, theme.accent_color);
+        }
     }
+}
+
+/// Greedy word wrap using the baked font advances. Blank lines are preserved
+/// so plain-text paragraphs keep their rhythm.
+pub fn wrapped_lines(text: &str, font_id: FontId, max_width: i32) -> Vec<String> {
+    let max_width = max_width.max(8);
+    let space_w = font::text_width(" ", font_id);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        let mut current_w = 0i32;
+        for word in paragraph.split_whitespace() {
+            let word_w = font::text_width(word, font_id);
+            if word_w > max_width {
+                if !current.is_empty() {
+                    lines.push(core::mem::take(&mut current));
+                    current_w = 0;
+                }
+                let mut chunk = String::new();
+                let mut chunk_w = 0i32;
+                for ch in word.chars() {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    let cw = font::text_width(s, font_id);
+                    if !chunk.is_empty() && chunk_w + cw > max_width {
+                        lines.push(core::mem::take(&mut chunk));
+                        chunk_w = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_w += cw;
+                }
+                if !chunk.is_empty() {
+                    lines.push(chunk);
+                }
+                continue;
+            }
+            if current.is_empty() {
+                current.push_str(word);
+                current_w = word_w;
+            } else if current_w + space_w + word_w <= max_width {
+                current.push(' ');
+                current.push_str(word);
+                current_w += space_w + word_w;
+            } else {
+                lines.push(core::mem::take(&mut current));
+                current.push_str(word);
+                current_w = word_w;
+            }
+        }
+        lines.push(current);
+    }
+    lines
+}
+
+pub fn wrapped_height(text: &str, font_id: FontId, max_width: i32, line_height: i32) -> i32 {
+    wrapped_lines(text, font_id, max_width).len() as i32 * line_height
 }
 
 /// Collect focusable widget IDs in tab order.
@@ -168,9 +257,17 @@ pub fn focus_ids(widgets: &[Widget]) -> alloc::vec::Vec<WidgetId> {
 mod tests {
     use super::*;
     extern crate alloc;
-    use alloc::string::String;
     use alloc::vec;
-    use alloc::vec::Vec;
+
+    #[test]
+    fn wrapping_splits_long_lines() {
+        let lines = wrapped_lines("un deux trois quatre cinq six sept huit", FontId::Body, 80);
+        assert!(lines.len() > 1);
+        for line in &lines {
+            assert!(font::text_width(line, FontId::Body) <= 80, "line too wide: {line}");
+        }
+        assert_eq!(lines.join(" "), "un deux trois quatre cinq six sept huit");
+    }
 
     #[test]
     fn focus_order() {

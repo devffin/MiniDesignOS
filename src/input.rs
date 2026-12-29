@@ -34,6 +34,8 @@ impl Layout {
 pub enum KeyCode {
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
     Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
+    Kp0, Kp1, Kp2, Kp3, Kp4, Kp5, Kp6, Kp7, Kp8, Kp9,
+    KpDot, KpMultiply, KpPlus, KpMinus, KpDivide,
     Minus, Equal, BracketLeft, BracketRight, Backslash, IsoBackslash, Semicolon, Quote, Backquote,
     Comma, Dot, Slash,
     Enter, Escape, Backspace, Tab, Space,
@@ -141,6 +143,7 @@ impl DecoderState {
                 0x53 => KeyCode::Delete,
                 0x1c => KeyCode::Enter,
                 0x1d => KeyCode::Ctrl,
+                0x35 => KeyCode::KpDivide,
                 0x38 => KeyCode::AltGr,
                 _ => KeyCode::Unknown,
             }
@@ -167,11 +170,18 @@ impl DecoderState {
                 0x2f => KeyCode::V, 0x30 => KeyCode::B, 0x31 => KeyCode::N,
                 0x32 => KeyCode::M, 0x33 => KeyCode::Comma, 0x34 => KeyCode::Dot,
                 0x35 => KeyCode::Slash, 0x36 => KeyCode::Shift,
-                0x38 => KeyCode::Alt, 0x39 => KeyCode::Space,
+                0x37 => KeyCode::KpMultiply, 0x38 => KeyCode::Alt, 0x39 => KeyCode::Space,
                 0x3b => KeyCode::F1, 0x3c => KeyCode::F2, 0x3d => KeyCode::F3,
                 0x3e => KeyCode::F4, 0x3f => KeyCode::F5, 0x40 => KeyCode::F6,
                 0x41 => KeyCode::F7, 0x42 => KeyCode::F8, 0x43 => KeyCode::F9,
                 0x44 => KeyCode::F10, 0x57 => KeyCode::F11, 0x58 => KeyCode::F12,
+                // Numeric keypad (NumLock on): always emits digits/operators,
+                // independent of the selected layout.
+                0x47 => KeyCode::Kp7, 0x48 => KeyCode::Kp8, 0x49 => KeyCode::Kp9,
+                0x4a => KeyCode::KpMinus, 0x4b => KeyCode::Kp4, 0x4c => KeyCode::Kp5,
+                0x4d => KeyCode::Kp6, 0x4e => KeyCode::KpPlus, 0x4f => KeyCode::Kp1,
+                0x50 => KeyCode::Kp2, 0x51 => KeyCode::Kp3, 0x52 => KeyCode::Kp0,
+                0x53 => KeyCode::KpDot,
                 _ => KeyCode::Unknown,
             }
         };
@@ -209,6 +219,25 @@ fn update_modifiers(
 ///   Shift, with AltGr symbols such as `@`, `#`, `[`, `]`, `{`, `}`.
 /// - QWERTY (US): standard US layout (AltGr is unused).
 pub fn char_for_key(key: KeyCode, shift: bool, altgr: bool, layout: Layout) -> Option<char> {
+    // Numeric keypad is layout-independent.
+    match key {
+        KeyCode::Kp0 => return Some('0'),
+        KeyCode::Kp1 => return Some('1'),
+        KeyCode::Kp2 => return Some('2'),
+        KeyCode::Kp3 => return Some('3'),
+        KeyCode::Kp4 => return Some('4'),
+        KeyCode::Kp5 => return Some('5'),
+        KeyCode::Kp6 => return Some('6'),
+        KeyCode::Kp7 => return Some('7'),
+        KeyCode::Kp8 => return Some('8'),
+        KeyCode::Kp9 => return Some('9'),
+        KeyCode::KpDot => return Some('.'),
+        KeyCode::KpMultiply => return Some('*'),
+        KeyCode::KpPlus => return Some('+'),
+        KeyCode::KpMinus => return Some('-'),
+        KeyCode::KpDivide => return Some('/'),
+        _ => {}
+    }
     let upper = shift;
     let letter = |lower: char, upper_char: char| if upper { upper_char } else { lower };
 
@@ -359,6 +388,18 @@ mod tests {
         let at = press(&mut st, 0x0b, Layout::Azerty);
         assert!(at.altgr);
         assert_eq!(at.typed(Layout::Azerty), Some('@'));
+    }
+
+    #[test]
+    fn keypad_is_layout_independent() {
+        let mut st = DecoderState::default();
+        assert_eq!(press(&mut st, 0x09, Layout::Azerty).typed(Layout::Azerty), Some('_'));
+        assert_eq!(press(&mut st, 0x08, Layout::Azerty).typed(Layout::Azerty), Some('è'));
+        assert_eq!(press(&mut st, 0x48, Layout::Azerty).typed(Layout::Azerty), Some('8'));
+        assert_eq!(press(&mut st, 0x4e, Layout::Azerty).typed(Layout::Azerty), Some('+'));
+        assert_eq!(press(&mut st, 0x4a, Layout::Qwerty).typed(Layout::Qwerty), Some('-'));
+        assert!(st.decode(0xe0, Layout::Azerty).is_none());
+        assert_eq!(press(&mut st, 0x35, Layout::Azerty).typed(Layout::Azerty), Some('/'));
     }
 
     #[test]

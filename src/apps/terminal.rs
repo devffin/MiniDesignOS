@@ -26,7 +26,7 @@ pub struct TerminalApp {
 impl TerminalApp {
     pub fn new() -> Self {
         let mut lines = Vec::new();
-        lines.push("MiniDesignOS Terminal 0.1.0 — noyau Rust maison".to_string());
+        lines.push("MiniDesignOS Terminal 0.1.0.0 — noyau Rust maison".to_string());
         lines.push("Tapez « aide » pour la liste des commandes.".to_string());
         Self {
             input: String::new(),
@@ -237,7 +237,8 @@ mod tests {
         let mut theme = crate::gfx::theme::Theme::default();
         let mut layout = Layout::Azerty;
         let mut app = TerminalApp::new();
-        let mut ctx = AppContext { theme: &mut theme, layout: &mut layout, info: &info, ticks: 100, focus_index: 0, log: |_| {} };
+        let mut focus_index = 0usize;
+        let mut ctx = AppContext { theme: &mut theme, layout: &mut layout, info: &info, ticks: 100, focus_index: &mut focus_index, log: |_| {} };
         let command = app.execute(cmd, &mut ctx);
         if let Some(c) = command {
             app.push(&alloc::format!("CMD:{:?}", c));

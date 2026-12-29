@@ -21,7 +21,7 @@ use minidesignos::gfx::theme::{Accent, Theme, ThemeMode};
 use minidesignos::input::{DecoderState, Layout};
 use minidesignos::wm::{Desktop, SystemInfo};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION_FILE: &str = include_str!("../VERSION");
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -107,8 +107,8 @@ pub extern "C" fn kernel_main() -> ! {
         .sum();
 
     let mut info = SystemInfo {
-        version: VERSION,
-        build: "v0.1.0-base",
+        version: VERSION_FILE.trim(),
+        build: "v0.1.0.0-base",
         cpu: cpu::cpu_brand(),
         firmware: limine::firmware_name(),
         memory_total: mem_total,
@@ -164,7 +164,7 @@ pub extern "C" fn kernel_main() -> ! {
                 if boot.fade(ticks) > 0 {
                     desktop.render(&mut canvas, &info, ticks);
                 }
-                boot.render(&mut canvas, ticks, &desktop.theme, VERSION);
+                boot.render(&mut canvas, ticks, &desktop.theme, VERSION_FILE.trim());
             }
             canvas.flush_to(pixels, width, stride);
 

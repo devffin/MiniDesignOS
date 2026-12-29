@@ -41,10 +41,10 @@ impl AppKind {
 
     pub fn default_rect(self, screen_w: i32, screen_h: i32) -> Rect {
         match self {
-            Self::About => centered(screen_w, screen_h, 560, 430),
+            Self::About => centered(screen_w, screen_h, 560, 450),
             Self::Terminal => { let r = centered(screen_w, screen_h, 680, 420); Rect::new(r.x+48, r.y+24, r.w, r.h) },
             Self::Calculator => { let r = centered(screen_w, screen_h, 320, 430); Rect::new(r.x-60, r.y-10, r.w, r.h) },
-            Self::Settings => { let r = centered(screen_w, screen_h, 600, 470); Rect::new(r.x+30, r.y+40, r.w, r.h) },
+            Self::Settings => { let r = centered(screen_w, screen_h, 600, 520); Rect::new(r.x+30, r.y+40, r.w, r.h) },
         }
     }
 
@@ -99,6 +99,20 @@ impl AppState {
             Self::Terminal(a) => a.on_key(ev, ctx),
             Self::Calculator(a) => a.on_key(ev, ctx),
             Self::Settings(a) => a.on_key(ev, ctx),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_windows_fit_on_screen() {
+        for kind in AppKind::ALL {
+            let r = kind.default_rect(1280, 720);
+            assert!(r.x >= 0 && r.right() <= 1280, "{:?} horizontally off-screen: {:?}", kind, r);
+            assert!(r.y >= crate::wm::MENU_H && r.bottom() <= 720 - 12, "{:?} vertically off-screen: {:?}", kind, r);
         }
     }
 }

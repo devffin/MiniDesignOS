@@ -32,7 +32,7 @@ pub struct SystemInfo {
 impl Default for SystemInfo {
     fn default() -> Self {
         Self {
-            version: "0.1.0",
+            version: "0.1.0.0",
             build: "dev",
             cpu: "x86_64",
             firmware: "BIOS",
@@ -61,7 +61,9 @@ pub struct AppContext<'a> {
     pub info: &'a SystemInfo,
     pub ticks: u64,
     /// Zero-based index of the currently focused widget in the app's view.
-    pub focus_index: usize,
+    /// Apps may move it (e.g. calculator arrow-key grid) and the window
+    /// manager reuses it to draw the focus ring.
+    pub focus_index: &'a mut usize,
     pub log: fn(&str),
 }
 
@@ -335,15 +337,16 @@ impl Desktop {
         }
 
         if let Some(pos) = self.focused {
+            let win = &mut self.windows[pos];
             let mut ctx = AppContext {
                 theme: &mut self.theme,
                 layout: &mut self.layout,
                 info,
                 ticks,
-                focus_index: self.windows[pos].focus_index,
+                focus_index: &mut win.focus_index,
                 log: self.log,
             };
-            let cmd = self.windows[pos].state.on_key(ev, &mut ctx);
+            let cmd = win.state.on_key(ev, &mut ctx);
             if let Some(cmd) = cmd {
                 return self.apply(cmd, info, ticks);
             }
@@ -482,7 +485,10 @@ impl Desktop {
                 canvas.draw_text(item.label(), x + 18, widgets::baseline(Rect::new(0, ry, 0, row_h - 2), FontId::Body), FontId::Body, t.text);
             }
             let hint = match item {
-                MenuItem::App(_) => "Alt+F",
+                MenuItem::App(AppKind::About) => "Alt+F1",
+                MenuItem::App(AppKind::Terminal) => "Alt+F2",
+                MenuItem::App(AppKind::Calculator) => "Alt+F3",
+                MenuItem::App(AppKind::Settings) => "Alt+F4",
                 MenuItem::ToggleTheme => "Alt+M",
                 MenuItem::ToggleLayout => "Alt+L",
                 MenuItem::Shutdown => "Alt+Suppr",

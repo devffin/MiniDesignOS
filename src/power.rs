@@ -216,7 +216,7 @@ mod tests {
             for theme in [Theme::default(), Theme::new(ThemeMode::Light, Accent::Blue)] {
                 let mut buf = vec![0u32; 320 * 200];
                 let mut c = Canvas::new(&mut buf, 320, 200, 320, 16, 8, 0);
-                PowerScreen::new(action, 0).render(&mut c, 100, &theme, "0.3.0.0");
+                PowerScreen::new(action, 0).render(&mut c, 100, &theme, "0.3.0.1");
                 assert!(buf.iter().any(|&p| p != 0), "{action:?} rendered a blank frame");
             }
         }
@@ -227,8 +227,8 @@ mod tests {
         let mut a = vec![0u32; 160 * 120];
         let mut b = vec![0u32; 160 * 120];
         let theme = Theme::default();
-        render_sleep(&mut Canvas::new(&mut a, 160, 120, 160, 16, 8, 0), 0, &theme, "0.3.0.0");
-        render_sleep(&mut Canvas::new(&mut b, 160, 120, 160, 16, 8, 0), 120, &theme, "0.3.0.0");
+        render_sleep(&mut Canvas::new(&mut a, 160, 120, 160, 16, 8, 0), 0, &theme, "0.3.0.1");
+        render_sleep(&mut Canvas::new(&mut b, 160, 120, 160, 16, 8, 0), 120, &theme, "0.3.0.1");
         assert_ne!(a, b, "breathing dot should change between pulse extremes");
     }
 }

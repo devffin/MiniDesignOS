@@ -55,14 +55,20 @@ jobs:
           echo "QEMU exit code: $code (expected 1 from isa-debug-exit)"
           cat serial.log
           test "$code" -eq 1
+          tr -d '\r' < serial.log | grep -Eq '^\[MiniDesignOS\] \[ *[0-9]+\.[0-9]{3}\] INFO  boot  : MINIDESIGNOS_BOOT$'
           for marker in \
             MINIDESIGNOS_BOOT \
+            MINIDESIGNOS_HEAP_OK \
+            MINIDESIGNOS_IDT_OK \
             MINIDESIGNOS_SELFTEST_OK \
+            MINIDESIGNOS_APPS_READY \
             MINIDESIGNOS_UI_READY \
+            MINIDESIGNOS_FRAME_OK \
             MINIDESIGNOS_READY \
             MINIDESIGNOS_SELFTEST_DONE; do
             grep -q "$marker" serial.log
           done
+          grep -Eq 'MINIDESIGNOS_MOUSE_(OK|UNAVAILABLE)' serial.log
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

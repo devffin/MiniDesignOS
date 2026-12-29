@@ -1,6 +1,6 @@
 # MiniDesignOS
 
-> Current version: **0.3.0.0** (pre-1.0, unstable base)
+> Current version: **0.3.0.1** (pre-1.0, unstable base)
 
 MiniDesignOS is a tiny, design-first **x86_64 operating system** with a homemade Rust kernel.  
 Temporary project name: **MiniDesignOS**.
@@ -16,6 +16,7 @@ The current base focuses on a premium minimal boot experience and a small deskto
 - Switchable look: **dark/light** theme + accent color
 - Built-in apps (French UI): **À propos**, **Terminal**, **Calculateur**, **Paramètres**
 - AZERTY (default) and QWERTY layouts, including AltGr symbols and numeric keypad input
+- Structured COM1 serial logs with timestamps, severity levels, module tags and detailed exception/panic diagnostics (see [Serial logs](#serial-logs))
 - CI that builds/tests and publishes the bootable ISOs as artifacts
 
 > UI language: French.  
@@ -69,6 +70,7 @@ On AZERTY, digits are typed with `Shift` + the number row; `AltGr` gives symbols
 │   ├── limine.rs        # Limine protocol responses
 │   ├── mm.rs            # small heap allocator
 │   ├── boot.rs          # premium boot screen
+│   ├── logging.rs       # serial log formatting helpers (levels, timestamps)
 │   ├── power.rs         # shutdown / restart / sleep screens (library)
 │   ├── selftest.rs      # in-kernel sanity checks
 │   ├── arch/            # x86_64 CPU/IDT/PIC/PIT/keyboard/mouse/serial/power
@@ -111,16 +113,41 @@ On Windows, `make test` and `make kernel` work natively, while `make iso`, `make
 ## Self-test mode
 
 `make selftest-iso` builds `MiniDesignOS-selftest.iso`, which appends `selftest` to the boot cmdline (the second entry in `limine.conf` does the same). It runs kernel sanity checks, renders the first frame, logs the markers below, and exits QEMU through `isa-debug-exit` (QEMU exit code `1` means success because the guest writes `0`).  
-Serial markers used by CI:
+Serial markers used by CI (each marker is the message of a structured log line, see [Serial logs](#serial-logs)):
 
 - `MINIDESIGNOS_BOOT`
 - `MINIDESIGNOS_HEAP_OK`
 - `MINIDESIGNOS_IDT_OK`
 - `MINIDESIGNOS_MOUSE_OK` (or `MINIDESIGNOS_MOUSE_UNAVAILABLE` when no PS/2 mouse answers)
 - `MINIDESIGNOS_SELFTEST_OK`
+- `MINIDESIGNOS_APPS_READY`
 - `MINIDESIGNOS_UI_READY`
+- `MINIDESIGNOS_FRAME_OK`
 - `MINIDESIGNOS_READY`
 - `MINIDESIGNOS_SELFTEST_DONE`
+
+## Serial logs
+
+COM1 (`0x3F8`, 115200 baud, 8N1) receives a structured log by polling the UART with interrupts masked per line, so lines never interleave and logging never allocates. The layout is fixed:
+
+```text
+[MiniDesignOS] [    0.000] INFO  boot  : MINIDESIGNOS_BOOT
+[MiniDesignOS] [    0.000] INFO  gfx   : framebuffer 1280x720 pitch=5120 bpp=32 shifts=16,8,0
+[MiniDesignOS] [    0.532] INFO  test  : MINIDESIGNOS_SELFTEST_OK
+[MiniDesignOS] [    2.340] INFO  boot  : MINIDESIGNOS_READY
+```
+
+- **Timestamp**: seconds.milliseconds from the 100 Hz PIT counter (`0.000` for the first lines before the timer starts).
+- **Level**: `DEBUG`, `INFO`, `WARN` or `ERROR`. The default threshold is `INFO`; append `loglevel=debug|info|warn|error` to the kernel cmdline. `loglevel=debug` also logs input events (decoded keys and mouse button edges).
+- **Module**: `boot`, `mm`, `cpu`, `gfx`, `input`, `wm`, `power`, `test`, `panic`.
+- Control characters are sanitized, `\n` becomes CRLF, and output is skipped when no UART answers at `0x3F8` so a missing serial port never stalls boot. The transmitter is drained before QEMU exit, power-off and reset.
+
+Every `MINIDESIGNOS_*` marker stays at the end of its line, so existing CI checks and scripts keep working. The boot sequence also records firmware, CPU brand, framebuffer geometry, memory/heap size, cmdline, theme/layout, self-test count and boot duration. Power events log transition start/finish and sleep/wake source (keyboard or mouse with cursor position).
+
+Fatal errors include full diagnostics:
+
+- CPU exceptions log vector, decoded name, error code, `RIP`, `CS`, `RFLAGS` (plus `CR2` for `#PF`) followed by `MINIDESIGNOS_EXCEPTION`.
+- Panics log the panic message and source location followed by `MINIDESIGNOS_PANIC`.
 
 ## GitHub Actions / releases
 
@@ -150,6 +177,7 @@ Versioning starts at **0.x.x.x** (no 1.0.0 until a stable release). PR flow: `ag
 - The font is pre-baked at build-tool time (`tools/gen_font.py`) from Inter (SIL OFL 1.1), keeping runtime simple.
 - Power transitions render at ~25 fps for 2 seconds, then the kernel requests ACPI S5 soft-off (QEMU q35/Bochs/VirtualBox ports, `isa-debug-exit` fallback) or resets via the PS/2 controller pulse, the PCI reset control register and a triple-fault fallback. Restart in QEMU requires omitting `-no-reboot`, so `make qemu` reboots the ISO instead of exiting.
 - The kernel runs with the legacy 8259 PIC + PIT in uniprocessor mode and disables the local APIC so IRQ0/IRQ1/IRQ12 are delivered reliably under QEMU/TCG/WHPX.
+- Serial logs use a fixed-width prefix (`timestamp`, level, module), a stack-only formatter (no heap), and a UART probe at boot; markers used by automation are normal `INFO` messages on their own lines.
 
 ## Roadmap (next)
 

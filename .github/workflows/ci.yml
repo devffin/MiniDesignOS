@@ -66,14 +66,20 @@ jobs:
           cat serial.log
           echo "--------------------"
           test "$code" -eq 1
+          tr -d '\r' < serial.log | grep -Eq '^\[MiniDesignOS\] \[ *[0-9]+\.[0-9]{3}\] INFO  boot  : MINIDESIGNOS_BOOT$'
           for marker in \
             MINIDESIGNOS_BOOT \
+            MINIDESIGNOS_HEAP_OK \
+            MINIDESIGNOS_IDT_OK \
             MINIDESIGNOS_SELFTEST_OK \
+            MINIDESIGNOS_APPS_READY \
             MINIDESIGNOS_UI_READY \
+            MINIDESIGNOS_FRAME_OK \
             MINIDESIGNOS_READY \
             MINIDESIGNOS_SELFTEST_DONE; do
             grep -q "$marker" serial.log
           done
+          grep -Eq 'MINIDESIGNOS_MOUSE_(OK|UNAVAILABLE)' serial.log
 
       - name: Upload ISO artifacts
         uses: actions/upload-artifact@v4

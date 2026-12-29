@@ -70,19 +70,23 @@ pub fn cpu_brand() -> &'static str {
             let eax: u32;
             let ecx: u32;
             let edx: u32;
-            // CPUID clobbers RBX, which LLVM may keep live. Stash/restore it
-            // with XCHG through an allocated temporary instead of push/pop,
-            // so the result survives whatever register the compiler picks.
-            let ebx_out: u32;
+            // CPUID clobbers RBX, which LLVM may keep live (and rbx cannot
+            // be named as an asm operand). Stash/restore it with a 64-bit
+            // XCHG through an allocated temporary. The XCHG must be 64-bit:
+            // swapping only EBX zero-extends the restored value and loses the
+            // upper half of a live RBX (e.g. a stack pointer held across the
+            // call), which caused a #PF on the next use.
+            let ebx_tmp: u64;
             asm!(
-                "xchg {tmp:e}, ebx",
+                "xchg {tmp}, rbx",
                 "cpuid",
-                "xchg {tmp:e}, ebx",
+                "xchg {tmp}, rbx",
                 inout("eax") *leaf => eax,
                 out("ecx") ecx,
                 out("edx") edx,
-                tmp = inout(reg) 0u32 => ebx_out,
+                tmp = inout(reg) 0u64 => ebx_tmp,
             );
+            let ebx_out = ebx_tmp as u32;
             let mut bytes = [0u8; 16];
             bytes[0..4].copy_from_slice(&eax.to_le_bytes());
             bytes[4..8].copy_from_slice(&ebx_out.to_le_bytes());

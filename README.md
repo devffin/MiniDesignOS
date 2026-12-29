@@ -1,6 +1,6 @@
 # MiniDesignOS
 
-> Current version: **0.2.0.0** (pre-1.0, unstable base)
+> Current version: **0.2.0.1** (pre-1.0, unstable base)
 
 MiniDesignOS is a tiny, design-first **x86_64 operating system** with a homemade Rust kernel.  
 Temporary project name: **MiniDesignOS**.
@@ -140,6 +140,8 @@ Versioning starts at **0.x.x.x** (no 1.0.0 until a stable release). PR flow: `ag
 - The UI is rendered by a small software compositor into a back buffer, then flushed to the Limine framebuffer.
 - Window corners, launcher and controls use signed-distance rounded shapes, so outlines stay smooth at any radius.
 - Mouse input is handled through the 8042 auxiliary port (IRQ12), with ACK bytes consumed while interrupts are still disabled during boot.
+- Rendering is paced at about 25 fps during boot and capped around 30 fps on the desktop; when idle, frames are only repainted on input or when the uptime second changes.
+- Fast paths keep the software compositor responsive even under QEMU/TCG: hardware `sqrtss` for corner anti-aliasing, span fills for rounded interiors, corner-only SDF evaluation for outlines, and shadows clipped to their visible strips around windows.
 - The calculator uses fixed-point integer math (no floating-point formatting dependency in the kernel path).
 - The font is pre-baked at build-tool time (`tools/gen_font.py`) from Inter (SIL OFL 1.1), keeping runtime simple.
 - The kernel runs with the legacy 8259 PIC + PIT in uniprocessor mode and disables the local APIC so IRQ0/IRQ1/IRQ12 are delivered reliably under QEMU/TCG/WHPX.

@@ -149,8 +149,17 @@ pub extern "C" fn kernel_main() -> ! {
     log("MINIDESIGNOS_UI_READY");
 
     let mut last_drawn_tick = u64::MAX;
+    let mut last_uptime_sec = u64::MAX;
     let mut selftest_sent = false;
     let mut first_frame = false;
+    let mut was_booting = true;
+    let mut dirty = true;
+
+    // Frame pacing: 25 fps while the boot animation/crossfade runs, 30 fps max
+    // for the desktop. An idle desktop is only redrawn when something changes
+    // (input/launcher/open windows, or the uptime seconds readout).
+    const BOOT_FRAME_TICKS: u64 = 4;
+    const DESKTOP_FRAME_TICKS: u64 = 3;
 
     loop {
         let ticks = arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
@@ -161,6 +170,7 @@ pub extern "C" fn kernel_main() -> ! {
                     if !desktop.handle_key(ev, &info, ticks) {
                         qemu_exit(0);
                     }
+                    dirty = true;
                 }
             }
         }
@@ -168,27 +178,53 @@ pub extern "C" fn kernel_main() -> ! {
         while let Some(byte) = mouse::pop() {
             if let Some(pkt) = mouse_decoder.feed(byte) {
                 // Ignore pointer input while the boot screen still covers the desktop.
-                if boot.finished(ticks) && !desktop.handle_mouse(pkt, &info, ticks) {
-                    qemu_exit(0);
+                if boot.finished(ticks) {
+                    if !desktop.handle_mouse(pkt, &info, ticks) {
+                        qemu_exit(0);
+                    }
+                    dirty = true;
                 }
             }
         }
 
-        if ticks != last_drawn_tick {
-            last_drawn_tick = ticks;
-            info.memory_used = mm::used() as u64;
+        let booting = !boot.finished(ticks);
+        if !booting {
+            if was_booting {
+                was_booting = false;
+                dirty = true;
+            }
+            let sec = ticks / 100;
+            if sec != last_uptime_sec {
+                last_uptime_sec = sec;
+                dirty = true;
+            }
+        }
+        let elapsed = if last_drawn_tick == u64::MAX {
+            u64::MAX
+        } else {
+            ticks.saturating_sub(last_drawn_tick)
+        };
+        let due = if booting {
+            elapsed >= BOOT_FRAME_TICKS
+        } else {
+            dirty && elapsed >= DESKTOP_FRAME_TICKS
+        };
 
-            if boot.finished(ticks) {
-                desktop.render(&mut canvas, &info, ticks);
-            } else {
+        if due {
+            info.memory_used = mm::used() as u64;
+            if booting {
                 // While the boot screen is fully opaque, skip rendering the
                 // desktop underneath (saves a lot of work, especially in TCG).
                 if boot.fade(ticks) > 0 {
                     desktop.render(&mut canvas, &info, ticks);
                 }
                 boot.render(&mut canvas, ticks, &desktop.theme, version);
+            } else {
+                desktop.render(&mut canvas, &info, ticks);
+                dirty = false;
             }
             canvas.flush_to(pixels, width, stride);
+            last_drawn_tick = ticks;
 
             if !first_frame {
                 log("MINIDESIGNOS_FRAME_OK");
@@ -201,7 +237,7 @@ pub extern "C" fn kernel_main() -> ! {
                 }
             }
 
-            if !selftest_sent && boot.finished(ticks) {
+            if !selftest_sent && !booting {
                 log("MINIDESIGNOS_READY");
                 selftest_sent = true;
             }

@@ -55,7 +55,7 @@ jobs:
           echo "QEMU exit code: $code (expected 1 from isa-debug-exit)"
           cat serial.log
           test "$code" -eq 1
-          grep -Eq '^\[MiniDesignOS\] \[ *[0-9]+\.[0-9]{3}\] INFO  boot  : MINIDESIGNOS_BOOT$' serial.log
+          tr -d '\r' < serial.log | grep -Eq '^\[MiniDesignOS\] \[ *[0-9]+\.[0-9]{3}\] INFO  boot  : MINIDESIGNOS_BOOT$'
           for marker in \
             MINIDESIGNOS_BOOT \
             MINIDESIGNOS_HEAP_OK \
